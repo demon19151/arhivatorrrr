@@ -34,7 +34,6 @@ impl Range<'_> {
     }
 }
 
-const N: usize = 10;
 // Two 8-bit counts per node. Discount old evidence when a run breaks.
 struct Tables {
     next: Vec<[u16; 2]>,
@@ -87,6 +86,19 @@ fn hash(x: u64) -> usize {
 }
 
 pub fn run<const READ: bool>(data: &mut [u8], input: &[u8], stride: usize) -> Option<Vec<u8>> {
+    predict::<READ, 10>(data, input, stride)
+}
+
+pub fn text<const READ: bool>(data: &mut [u8], input: &[u8]) -> Option<Vec<u8>> {
+    predict::<READ, 14>(data, input, 1)
+}
+
+fn predict<const READ: bool, const N: usize>(
+    data: &mut [u8],
+    input: &[u8],
+    stride: usize,
+) -> Option<Vec<u8>> {
+    let rich = N == 14;
     let mut r = Range {
         lo: 0,
         hi: u32::MAX,
@@ -101,8 +113,9 @@ pub fn run<const READ: bool>(data: &mut [u8], input: &[u8], stride: usize) -> Op
     let t = tables();
     let size = data.len().next_power_of_two().clamp(4096, 1 << 17);
     let mut nodes = vec![[0u16; 16]; size * 2 * (N - 1)];
+    let mut older_word = 0u64;
     let mut matches = vec![0usize; size * 8];
-    let mut weights = vec![[70i32; N]; 1024];
+    let mut weights = [[70i32; N]; 1024];
     let (mut history, mut types, mut word, mut prev_word) = (0u64, 0u64, 0u64, 0u64);
     let (mut pos, mut length) = (0usize, 0usize);
     for i in 0..data.len() {
@@ -135,16 +148,28 @@ pub fn run<const READ: bool>(data: &mut [u8], input: &[u8], stride: usize) -> Op
             } else {
                 prev_word.wrapping_mul(31337) ^ word
             },
+            history & 0xffffffff,
+            (types & 0xfffff) * 256 + last as u64,
+            (types & 0xfff) ^ (history & 0xffff00),
+            older_word.wrapping_mul(101) ^ prev_word.wrapping_mul(997) ^ word,
         ];
         let mut prefix = 1usize;
-        let mut index = [0; N - 1];
+        let mut index = [0; N];
         let mut matched = length > 0;
         for shift in (0..8).rev() {
             if shift == 7 || shift == 3 {
                 for j in 0..N - 1 {
-                    index[j] = j * size * 2
-                        + ((hash(ctx[j].wrapping_mul(257).wrapping_add(prefix as u64)) >> 24)
-                            & (size * 2 - 1));
+                    let h = hash(ctx[j].wrapping_mul(257).wrapping_add(prefix as u64));
+                    index[j] = j * size * 2 + ((h >> 24) & (size * 2 - 1));
+                    if rich && j >= 2 {
+                        // The unused root slot identifies colliding context histories.
+                        let row = &mut nodes[index[j]];
+                        let tag = (h >> 8) as u16;
+                        if row[0] != tag {
+                            *row = [0; 16];
+                            row[0] = tag
+                        }
+                    }
                 }
             }
             let depth = 1 << (3 - shift % 4);
@@ -176,7 +201,7 @@ pub fn run<const READ: bool>(data: &mut [u8], input: &[u8], stride: usize) -> Op
             }
             let p = t.squash[((dot >> 12) + 1536).clamp(0, 3072) as usize];
             let bit = r.bit::<READ>(p, (data[i] as usize >> shift) & 1)?;
-            let err = (bit as i32 * 65536 - p as i32) >> 4;
+            let err = (bit as i32 * 65536 - p as i32) >> if rich { 6 } else { 4 };
             for j in 0..N {
                 let delta = (err * x[j] + 32768) >> 16;
                 for k in groups {
@@ -203,6 +228,7 @@ pub fn run<const READ: bool>(data: &mut [u8], input: &[u8], stride: usize) -> Op
         if c.is_ascii_alphanumeric() || c >= 128 {
             word = word.wrapping_mul(263) + c.to_ascii_lowercase() as u64
         } else if word != 0 {
+            older_word = prev_word;
             prev_word = word;
             word = 0
         }

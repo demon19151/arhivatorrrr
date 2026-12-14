@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 mod codec;
+mod fields;
 mod model;
 mod repeat;
 

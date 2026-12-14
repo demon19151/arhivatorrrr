@@ -34,7 +34,9 @@ assert post('decompress', post('compress', iter([b'ab',b'cd']))[0])[0]==b'abcd'
 archives=[]
 for name,data in samples():
     arc,ms=post('compress',data)
-    assert len(arc)<=len(data)+12
+    assert len(arc)<=len(data)+5
+    if len(data)<2:
+        assert len(arc)==len(data)+1
     archives.append((name,len(data),hashlib.sha256(data).digest(),arc,ms))
 print('file input archive ratio encode_ms decode_ms')
 for name,n,digest,arc,ms in reversed(archives):
