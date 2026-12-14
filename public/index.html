@@ -6,59 +6,39 @@
   <meta name="theme-color" content="#151617">
   <meta name="description" content="Сжатие и распаковка файлов без потери данных">
   <title>Архиватор Онлайн</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <div class="app-shell">
   <header class="site-header">
     <a class="brand" href="/" aria-label="Архиватор Онлайн">
-      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M7 9.5 16 5l9 4.5-9 4.5zm0 0V16l9 4.5 9-4.5V9.5M7 16v6.5l9 4.5 9-4.5V16M16 14v13"/></svg></span>
-      <span class="brand-copy"><strong>Архиватор Онлайн</strong><span>Сжатие и распаковка файлов</span></span>
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M7 9.5 16 5l9 4.5-9 4.5-9-4.5Z" fill="currentColor"/><path d="M7 9.5V16l9 4.5 9-4.5V9.5M7 16v6.5l9 4.5 9-4.5V16" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M16 14v13" stroke="var(--brand-mark-cutout)" stroke-width="2"/></svg></span>
+      <span class="brand-copy"><strong>Архиватор Онлайн</strong><span>Сжатие и распаковка файлов в браузере</span></span>
     </a>
     <div class="header-actions">
-      <button id="themeToggle" class="icon-button" type="button" aria-label="Переключить тему" title="Переключить тему"><svg viewBox="0 0 24 24" class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg viewBox="0 0 24 24" class="moon"><path d="M20.5 15.4A8.5 8.5 0 0 1 8.6 3.5 8.5 8.5 0 1 0 20.5 15.4Z"/></svg></button>
-      <button id="languageButton" class="language-control" type="button" aria-label="Выбрать язык">RU <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+      <button id="themeToggle" class="icon-button" type="button" aria-label="Переключить тему" title="Переключить тему"><svg class="theme-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg><svg class="theme-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M20.5 15.4A8.5 8.5 0 0 1 8.6 3.5 8.5 8.5 0 1 0 20.5 15.4Z"/></svg></button>
+      <div id="languageControl" class="language-control"><span class="sr-only">Язык</span><button id="languageButton" class="language-button" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Язык"><span id="languageButtonText">RU</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div id="languageMenu" class="language-menu" role="listbox" hidden><button type="button" role="option" data-language="ru" aria-selected="true">RU</button><button type="button" role="option" data-language="en" aria-selected="false">EN</button></div></div>
     </div>
   </header>
 
-  <main class="workspace" id="workspace">
+  <main id="workspace" class="workspace">
     <section class="left-panel" aria-labelledby="leftTitle">
-      <div class="panel-heading">
-        <span class="heading-icon"><svg viewBox="0 0 24 24"><path d="m4 7 8-4 8 4-8 4-8-4Zm0 5 8 4 8-4M4 17l8 4 8-4"/></svg></span>
-        <span><h1 id="leftTitle">Сжатие файлов</h1><p id="leftSubtitle">Объедините файлы в архив и уменьшите их размер</p></span>
-      </div>
-
-      <div class="drop-zone" id="dropZone" role="button" tabindex="0" aria-label="Выбрать файлы">
-        <input id="fileInput" type="file" multiple hidden>
-        <div class="drop-content">
-          <span class="upload-icon"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m14-7-5-5-5 5m5-5v12"/></svg></span>
-          <strong id="dropText">Перетащите файлы сюда</strong>
-          <span class="drop-hint">или нажмите для выбора</span>
-          <span class="format-badge"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6"/></svg><span id="formatText">Поддерживаются любые файлы</span></span>
-        </div>
-      </div>
-
-      <div id="emptyState" class="empty-state"><svg viewBox="0 0 64 64"><path d="M20 32h24M32 20v24"/></svg><p>Файлы не выбраны</p></div>
-      <div id="fileSection" class="file-section" hidden>
-        <div class="file-controls">
-          <div class="file-summary"><strong id="fileCount">0 файлов</strong><span>·</span><span id="totalSize">0 Б</span></div>
-          <div class="control-buttons"><button id="selectAllButton" class="control-button">Выбрать все</button><button id="addFilesButton" class="control-button">Добавить ещё</button><button id="clearButton" class="control-button danger">Очистить</button></div>
-        </div>
-        <div id="fileList" class="file-list"></div>
-      </div>
+      <div class="panel-heading"><span class="heading-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="m4 7 8-4 8 4-8 4-8-4Z"/><path d="m4 12 8 4 8-4M4 17l8 4 8-4"/></svg></span><span><h1 id="leftTitle">Сжатие файлов</h1><p id="leftSubtitle">Объедините файлы в архив и уменьшите их размер</p></span></div>
+      <div class="drop-zone" id="dropZone"><input id="fileInput" type="file" multiple hidden><div class="drop-content"><span class="upload-icon" aria-hidden="true"><svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5M12 3v12"/></svg></span><span id="dropText" class="drop-text">Перетащите файлы сюда</span><span id="dropHint" class="drop-hint">или нажмите для выбора</span><span id="formatBadge" class="format-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg><span id="formatText">Поддерживаются любые файлы</span></span></div></div>
+      <div id="emptyState" class="empty-state"><svg width="44" height="44" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2" opacity="0.28"><path d="M20 32h24M32 20v24"/></svg><p class="empty-text">Файлы не выбраны</p></div>
+      <div id="fileSection" class="file-section" hidden><div class="file-controls"><div class="file-summary"><span id="fileCount" class="count-text">0 файлов</span><span class="separator">·</span><span id="totalSize" class="size-text">0 Б</span></div><div class="control-buttons"><button id="selectAllButton" class="control-button" type="button">Выбрать все</button><button id="addFilesButton" class="control-button" type="button">Добавить ещё</button><button id="clearButton" class="control-button danger" type="button">Очистить</button></div></div><div id="fileList" class="file-list"></div></div>
     </section>
 
-    <section class="right-panel" aria-label="Операция">
-      <div class="mode-switcher" id="modeSwitcher"><span class="mode-indicator"></span><button id="compressMode" class="mode-button active" aria-pressed="true">Сжатие</button><button id="decompressMode" class="mode-button" aria-pressed="false">Распаковка</button></div>
-      <div id="idleState" class="panel-state idle-state"><div class="idle-icon"><svg viewBox="0 0 64 64"><path d="M42 19H24m11-7 7 7-7 7M22 45h18m-11-7-7 7 7 7"/></svg></div><p>Выберите файлы для начала работы</p></div>
-      <div id="readyState" class="panel-state" hidden><div class="state-kicker">Готово к запуску</div><div class="stats-block"><div class="stat-row"><span>Файлов выбрано:</span><strong id="readyFileCount">0</strong></div><div class="stat-row"><span>Общий размер:</span><strong id="readyTotalSize">0 Б</strong></div></div><p id="limitMessage" class="limit-message" hidden></p><button id="startButton" class="action-button"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m14-7-5-5-5 5m5-5v12"/></svg><span id="startButtonText">Сжать файлы</span></button></div>
-      <div id="processingState" class="panel-state" hidden><div class="progress-indicator"><div class="spinner"></div><strong id="processingText">Обработка файлов…</strong></div><div class="progress-details"><div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="processingProgressBar" class="progress-bar"></div></div><p id="processingProgress" class="progress-caption">Подготовка…</p></div></div>
-      <div id="successState" class="panel-state" hidden><div class="success-indicator"><strong>Готово!</strong></div><div id="resultStats" class="stats-block"></div><button id="downloadButton" class="action-button"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m14-5-5 5-5-5m5 5V3"/></svg><span id="downloadButtonText">Скачать архив</span></button><button id="resetButton" class="secondary-button">Обработать другие файлы</button></div>
-      <div id="errorState" class="panel-state" hidden><div class="error-indicator"><strong>Ошибка</strong></div><div id="errorMessage" class="error-message"></div><button id="retryButton" class="action-button">Попробовать снова</button></div>
+    <section class="right-panel" aria-label="Операция"><div id="modeSwitcher" class="mode-switcher" role="tablist" aria-label="Режим работы"><span class="mode-indicator" aria-hidden="true"></span><button id="compressMode" class="mode-button active" type="button" role="tab" aria-selected="true">Сжатие</button><button id="decompressMode" class="mode-button" type="button" role="tab" aria-selected="false">Распаковка</button></div>
+      <div id="idleState" class="panel-state idle-state"><div class="idle-icon" aria-hidden="true"><svg width="48" height="48" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M42 19H24M35 12l7 7-7 7M22 45h18M29 38l-7 7 7 7"/></svg></div><p class="idle-text">Выберите файлы для начала работы</p></div>
+      <div id="readyState" class="panel-state" hidden><div class="state-kicker">Готово к запуску</div><div class="stats-block"><div class="stat-row"><span class="stat-label">Файлов выбрано:</span><span id="readyFileCount" class="stat-value">0</span></div><div class="stat-row"><span class="stat-label">Общий размер:</span><span id="readyTotalSize" class="stat-value">0 Б</span></div></div><p id="limitMessage" class="limit-message" hidden></p><button id="startButton" class="action-button" type="button"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg><span id="startButtonText">Сжать файлы</span></button></div>
+      <div id="processingState" class="panel-state" hidden><div class="progress-indicator"><div class="spinner" aria-hidden="true"></div><span id="processingText" class="processing-text">Обработка файлов...</span></div><div class="progress-details"><div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="processingProgressBar" class="progress-bar"></div></div><p id="processingProgress" class="progress-caption">Подготовка...</p></div></div>
+      <div id="successState" class="panel-state" hidden><div class="success-indicator"><svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m22 4-10 10.01-3-3"/></svg><span class="success-title">Готово!</span></div><div id="resultStats" class="stats-block"></div><button id="downloadButton" class="action-button" type="button"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg><span id="downloadButtonText">Скачать архив</span></button><button id="resetButton" class="secondary-button" type="button">Обработать другие файлы</button></div>
+      <div id="errorState" class="panel-state" hidden><div class="error-indicator"><svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg><span class="error-title">Ошибка</span></div><div id="errorMessage" class="error-message"></div><button id="retryButton" class="action-button" type="button">Попробовать снова</button></div>
     </section>
   </main>
-
-  <section class="benefits"><article class="benefit"><b>ϟ</b><span><strong>Быстро</strong><small>Оптимизированное сжатие</small></span></article><article class="benefit"><b>◇</b><span><strong>Безопасно</strong><small>Файлы не сохраняются на сервере</small></span></article><article class="benefit"><b>∞</b><span><strong>Без потери данных</strong><small>Байты восстанавливаются точно</small></span></article></section>
+  <section class="benefits" aria-label="Преимущества"><article class="benefit"><span class="benefit-icon" aria-hidden="true">ϟ</span><span><strong>Быстро</strong><small>Обработка в отдельном Worker</small></span></article><article class="benefit"><span class="benefit-icon" aria-hidden="true">◇</span><span><strong>Безопасно</strong><small>Файлы не покидают браузер</small></span></article><article class="benefit"><span class="benefit-icon" aria-hidden="true">∞</span><span><strong>Без потери данных</strong><small>Байты восстанавливаются точно</small></span></article></section>
 </div>
 <script src="/app.js" defer></script>
 </body>

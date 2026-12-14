@@ -58,22 +58,6 @@
 
 @font-face {
   font-family: "Handjet";
-  src: url("/fonts/handjet-medium-500.ttf") format("truetype");
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Handjet";
-  src: url("/fonts/handjet-semibold-600.ttf") format("truetype");
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Handjet";
   src: url("/fonts/handjet-bold-700.ttf") format("truetype");
   font-style: normal;
   font-weight: 700;
@@ -1027,35 +1011,6 @@ input:focus-visible + * {
   white-space: nowrap;
 }
 
-.brand-mark svg,.heading-icon svg,.upload-icon svg,.format-badge svg,.idle-icon svg,.action-button svg,.language-control svg,.icon-button svg {fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.brand-mark svg{width:100%;height:100%;stroke-width:2}
-.heading-icon svg{width:22px;height:22px}.upload-icon svg{width:42px;height:42px}.format-badge svg{width:14px;height:14px;flex:none}.idle-icon svg{width:48px;height:48px}.action-button svg{width:19px;height:19px;flex:none}.language-control svg,.icon-button svg{width:18px;height:18px;flex:none}
-.mode-switcher[data-mode="decompress"] .mode-indicator{transform:translateX(100%)}
-.sun,.moon{width:19px;height:19px}.moon{display:none}
-:root[data-theme="light"] .sun{display:none}:root[data-theme="light"] .moon{display:block}
-.file-remove{width:28px;height:28px;font:24px/1 "Handjet",sans-serif}
-.success-indicator{padding-top:10px}.success-indicator strong{color:var(--accent);font:700 24px "Handjet",sans-serif}
-.progress-indicator{padding-top:70px}
-.error-indicator{padding:34px 12px 5px;text-align:center}.error-indicator strong{color:var(--danger);font:700 24px "Handjet",sans-serif}
-.privacy-notice{display:none}#languageButton{cursor:pointer;font:inherit}
-.drop-zone:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.limit-message.is-error{color:var(--danger)}
-
-.mode-switcher[data-mode="decompress"] .mode-indicator { transform: translateX(100%); }
-.sun, .moon { width: 19px; height: 19px; }
-.moon { display: none; }
-:root[data-theme="light"] .sun { display: none; }
-:root[data-theme="light"] .moon { display: block; }
-.file-remove { width: 28px; height: 28px; font: 24px/1 "Handjet",sans-serif; }
-.success-indicator { padding-top: 10px; }
-.success-indicator strong { color: var(--accent); font: 700 24px "Handjet",sans-serif; }
-.progress-indicator { padding-top: 70px; }
-.error-indicator { padding: 34px 12px 5px; text-align: center; }
-.error-indicator strong { color: var(--danger); font: 700 24px "Handjet",sans-serif; }
-.privacy-notice { display: none; }
-#languageButton { cursor: pointer; font: inherit; }
-.drop-zone:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.limit-message.is-error { color: var(--danger); }
-
 @media (min-width: 901px) and (max-height: 760px) {
   .site-header {
     min-height: 64px;
@@ -1196,20 +1151,6 @@ input:focus-visible + * {
   .control-button {
     flex: 1;
   }
-}
-
-@media (max-width:680px){
- .workspace{grid-template-columns:minmax(0,1fr)}.left-panel{min-height:min(640px,75vh)}.right-panel{min-height:360px}
- .file-controls{align-items:flex-start;flex-direction:column}.control-buttons{width:100%;flex-wrap:wrap}.control-button{flex:1;padding-inline:7px}
-}
-
-@media (max-width: 680px) {
-  .workspace { grid-template-columns: minmax(0,1fr); }
-  .left-panel { min-height: min(640px,75vh); }
-  .right-panel { min-height: 360px; }
-  .file-controls { align-items: flex-start; flex-direction: column; }
-  .control-buttons { width: 100%; flex-wrap: wrap; }
-  .control-button { flex: 1; padding-inline: 7px; }
 }
 
 /* Compact type scale with the requested +4px size adjustment. */

@@ -32,7 +32,7 @@ def samples():
 assert json.load(urllib.request.urlopen(base+'health')) == {'status':'ok'}
 with urllib.request.urlopen(base.replace('/v1/','')+'/') as r:
     assert 'Архиватор Онлайн'.encode() in r.read()
-for asset in ('style.css','app.js','fonts/handjet-bold-700.ttf'):
+for asset in ('style.css','app.js','favicon.svg','fonts/handjet-bold-700.ttf'):
     with urllib.request.urlopen(base.replace('/v1/','')+'/'+asset) as r:
         assert r.status==200 and len(r.read())>0
 assert post('decompress', post('compress', iter([b'ab',b'cd']))[0])[0]==b'abcd'

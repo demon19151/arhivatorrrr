@@ -75,6 +75,12 @@ fn main() {
                 "text/html; charset=utf-8",
                 include_bytes!("../public/index.html").to_vec(),
             ),
+            (Method::Get, "/favicon.svg") => send(
+                req,
+                200,
+                "image/svg+xml",
+                include_bytes!("../public/favicon.svg").to_vec(),
+            ),
             (Method::Get, "/style.css") => send(
                 req,
                 200,

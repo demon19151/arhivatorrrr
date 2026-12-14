@@ -28,7 +28,7 @@
       const info=document.createElement('div');info.className='file-info';
       const name=document.createElement('span');name.className='file-name';name.textContent=entry.file.name;name.title=entry.file.name;
       const bytes=document.createElement('span');bytes.className='file-size';bytes.textContent=size(entry.file.size);info.append(name,bytes);
-      const remove=document.createElement('button');remove.className='file-remove';remove.disabled=busy;remove.setAttribute('aria-label',tr('Удалить файл','Remove file'));remove.textContent='×';remove.onclick=()=>{files.splice(index,1);render();if(files.length===0)show('idleState')};
+      const remove=document.createElement('button');remove.className='file-remove';remove.disabled=busy;remove.setAttribute('aria-label',tr('Удалить файл','Remove file'));remove.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>';remove.onclick=()=>{files.splice(index,1);render();if(files.length===0)show('idleState')};
       row.append(check,info,remove);fileList.append(row);
     });
     const selected=files.filter(x=>x.selected), totalSelected=selected.reduce((a,x)=>a+x.file.size,0),max=mode==='compress'?MAX_INPUT:MAX_ARCHIVE;
@@ -68,6 +68,7 @@
     $('leftTitle').textContent=tr(mode==='compress'?'Сжатие файлов':'Распаковка архива',mode==='compress'?'Compress files':'Extract archives');
     $('leftSubtitle').textContent=tr(mode==='compress'?'Объедините файлы в архив и уменьшите их размер':'Извлеките исходные файлы из архива',mode==='compress'?'Combine files and reduce their size':'Restore original files from an archive');
     $('dropText').textContent=tr(mode==='compress'?'Перетащите файлы сюда':'Перетащите архив сюда',mode==='compress'?'Drop files here':'Drop archives here');
+    $('dropHint').textContent=tr('или нажмите для выбора','or click to browse');
     $('formatText').textContent=tr(mode==='compress'?'Поддерживаются любые файлы':'Архивы .sloy и .sarb');
     $('startButtonText').textContent=tr(mode==='compress'?'Сжать файлы':'Распаковать архивы',mode==='compress'?'Compress files':'Extract archives');
     $('downloadButtonText').textContent=tr(mode==='compress'?'Скачать архив':'Скачать файлы');
@@ -129,11 +130,11 @@
   }
   function renderResult(){
     if(!result)return;
-    const row=(label,value,highlight=false)=>`<div class="stat-row"><span>${label}</span><strong class="${highlight?'highlight':''}">${value}</strong></div>`;
+    const row=(label,value,highlight=false)=>`<div class="stat-row"><span class="stat-label">${label}</span><span class="stat-value${highlight?' highlight':''}">${value}</span></div>`;
     if(result.type==='compress'){
       const ratio=result.archiveSize?result.originalSize/result.archiveSize:0,saved=Math.max(0,Math.round((1-result.archiveSize/result.originalSize)*100));
-      $('resultStats').innerHTML=row('Файлов обработано:',count(result.files.length))+row('Размер до сжатия:',size(result.originalSize))+row('Размер архива:',size(result.archiveSize))+row('Экономия:',`${saved}% (${ratio.toFixed(2)}×)`,true)+row('Время обработки:',`${(result.elapsed/1000).toFixed(2)} с`);
-    }else{$('resultStats').innerHTML=row('Архивов распаковано:',result.archiveCount)+row('Файлов восстановлено:',result.files.length,true)+row('Размер архивов:',size(result.compressedInputSize))+row('Восстановленный размер:',size(result.totalRestored))+row('Время обработки:',`${(result.elapsed/1000).toFixed(2)} с`)}
+      $('resultStats').innerHTML=row(tr('Файлов обработано:','Files processed:'),count(result.files.length))+row(tr('Размер до сжатия:','Original size:'),size(result.originalSize))+row(tr('Размер архива:','Archive size:'),size(result.archiveSize))+row(tr('Экономия:','Saved:'),`${saved}% (${ratio.toFixed(2)}×)`,true)+row(tr('Время обработки:','Processing time:'),`${(result.elapsed/1000).toFixed(2)} ${tr('с','s')}`);
+    }else{$('resultStats').innerHTML=row(tr('Архивов распаковано:','Archives extracted:'),result.archiveCount)+row(tr('Файлов восстановлено:','Files restored:'),result.files.length,true)+row(tr('Размер архивов:','Archive size:'),size(result.compressedInputSize))+row(tr('Восстановленный размер:','Restored size:'),size(result.totalRestored))+row(tr('Время обработки:','Processing time:'),`${(result.elapsed/1000).toFixed(2)} ${tr('с','s')}`)}
   }
   $('downloadButton').onclick=()=>{
     if(!result)return;
@@ -151,6 +152,7 @@
     $('leftTitle').textContent=tr(mode==='compress'?'Сжатие файлов':'Распаковка архива',mode==='compress'?'Compress files':'Extract archives');
     $('leftSubtitle').textContent=tr(mode==='compress'?'Объедините файлы в архив и уменьшите их размер':'Извлеките исходные файлы из архива',mode==='compress'?'Combine files and reduce their size':'Restore original files from an archive');
     $('dropText').textContent=tr(mode==='compress'?'Перетащите файлы сюда':'Перетащите архив сюда',mode==='compress'?'Drop files here':'Drop archives here');
+    $('dropHint').textContent=tr('или нажмите для выбора','or click to browse');
     $('formatText').textContent=tr(mode==='compress'?'Поддерживаются любые файлы':'Архивы .sloy и .sarb','Any file type is supported');
     $('compressMode').textContent=tr('Сжатие','Compress');$('decompressMode').textContent=tr('Распаковка','Extract');
     $('selectAllButton').textContent=tr('Выбрать все','Select all');$('addFilesButton').textContent=tr('Добавить ещё','Add more');$('clearButton').textContent=tr('Очистить','Clear');

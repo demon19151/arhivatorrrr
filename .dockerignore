@@ -2,6 +2,9 @@
 !Cargo.toml
 !Cargo.lock
 !public/index.html
+!public/favicon.svg
+!public/fonts/
+!public/fonts/**
 !public/
 !public/**
 !public/fonts/
