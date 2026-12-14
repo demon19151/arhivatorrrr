@@ -21,6 +21,14 @@ def samples():
     yield 'one', b'\xff'
     yield 'zeros', bytes(262144)
     yield 'sparse', rng.randbytes(16)+bytes(20000)+b'x'+bytes(80000)
+    sparse16 = bytearray(16384)
+    for i in rng.sample(range(len(sparse16)), 450):
+        sparse16[i] = rng.randrange(1, 256)
+    yield 'sparse-dat-like', bytes(sparse16)
+    sparse = bytearray(262144)
+    for _ in range(3200):
+        sparse[rng.randrange(len(sparse))] = rng.randrange(1, 256)
+    yield 'sparse-random-gaps', bytes(sparse)
     yield 'random', rng.randbytes(65536)
     yield 'text', Path('src/codec.rs').read_bytes()
     yield 'json', json.dumps([{'id':i,'value':'длинная строка для проверки повторений','key':i%50} for i in range(1000)],ensure_ascii=False).encode()

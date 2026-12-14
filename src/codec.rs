@@ -80,6 +80,135 @@ fn mixed_columns(data: &[u8], step: usize) -> Option<Vec<u8>> {
     (changed > 0 && changed < step).then_some(out)
 }
 
+// Encode the distances between rare bytes with a per-block Rice parameter.
+// This is cheaper than a varint plus a byte for every exception in near-zero
+// and sparse binary files, while keeping the original exception bytes intact.
+fn rice_sparse(data: &[u8], common: u8, max_size: usize) -> Option<Vec<u8>> {
+    let mut gaps = Vec::new();
+    let mut values = Vec::new();
+    let mut previous = 0usize;
+    for (i, &byte) in data.iter().enumerate() {
+        if byte != common {
+            gaps.push(i - previous);
+            values.push(byte);
+            previous = i + 1;
+        }
+    }
+    if gaps.len() < 16 || gaps.len() * 4 >= data.len() {
+        return None;
+    }
+
+    let mean = gaps.iter().sum::<usize>() / gaps.len();
+    let center = ((mean as f64 / std::f64::consts::LN_2).log2().floor() as isize).clamp(0, 15);
+    let (k, bit_len) = (-2..=2)
+        .map(|offset| (center + offset).clamp(0, 15) as usize)
+        .map(|k| {
+            let bits = gaps
+                .iter()
+                .map(|&gap| ((gap >> k) + 1 + k) as u64)
+                .sum::<u64>();
+            (k, bits)
+        })
+        .min_by_key(|&(_, bits)| bits)?;
+    let byte_len = usize::try_from(bit_len.checked_add(7)? / 8)
+        .ok()?
+        .checked_add(values.len())?
+        .checked_add(11)?;
+    if byte_len >= max_size {
+        return None;
+    }
+
+    let mut bit_len = 0usize;
+    let mut packed = Vec::new();
+    for gap in gaps {
+        let quotient = gap >> k;
+        let terminator = bit_len.checked_add(quotient)?;
+        packed.resize(terminator / 8 + 1, 0);
+        packed[terminator >> 3] |= 1 << (7 - (terminator & 7));
+        bit_len = terminator + 1;
+        for shift in (0..k).rev() {
+            if bit_len & 7 == 0 {
+                packed.push(0);
+            }
+            if gap >> shift & 1 != 0 {
+                packed[bit_len >> 3] |= 1 << (7 - (bit_len & 7));
+            }
+            bit_len += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(11 + packed.len() + values.len());
+    out.extend([15, common, k as u8]);
+    out.extend((values.len() as u32).to_le_bytes());
+    out.extend((bit_len as u32).to_le_bytes());
+    out.extend(packed);
+    out.extend(values);
+    Some(out)
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    position: usize,
+    length: usize,
+}
+impl BitReader<'_> {
+    fn bit(&mut self) -> Option<usize> {
+        if self.position >= self.length {
+            return None;
+        }
+        let bit = (self.data[self.position >> 3] >> (7 - (self.position & 7))) & 1;
+        self.position += 1;
+        Some(bit as usize)
+    }
+    fn bits(&mut self, count: usize) -> Option<usize> {
+        let mut value = 0usize;
+        for _ in 0..count {
+            value = value.checked_mul(2)?.checked_add(self.bit()?)?;
+        }
+        Some(value)
+    }
+}
+
+fn rice_restore(block: &[u8], size: usize) -> Option<Vec<u8>> {
+    let common = *block.get(1)?;
+    let k = *block.get(2)? as usize;
+    let count = num(block.get(3..)?)?;
+    let bit_len = num(block.get(7..)?)?;
+    if k > 15 || count < 16 || count >= size || count * 4 >= size {
+        return None;
+    }
+    let bit_bytes = bit_len.checked_add(7)? / 8;
+    let payload = block.get(11..)?;
+    if bit_bytes.checked_add(count)? != payload.len() || bit_len > size.saturating_mul(17) {
+        return None;
+    }
+    let (position_bits, values) = payload.split_at(bit_bytes);
+    let mut bits = BitReader {
+        data: position_bits,
+        position: 0,
+        length: bit_len,
+    };
+    let mut out = vec![common; size];
+    let mut previous = 0usize;
+    for &value in values {
+        let mut quotient = 0usize;
+        while bits.bit()? == 0 {
+            quotient = quotient.checked_add(1)?;
+            if quotient > size {
+                return None;
+            }
+        }
+        let gap = quotient.checked_shl(k as u32)?.checked_add(bits.bits(k)?)?;
+        let position = previous.checked_add(gap)?;
+        *out.get_mut(position)? = value;
+        previous = position.checked_add(1)?;
+    }
+    if bits.position != bit_len {
+        return None;
+    }
+    Some(out)
+}
+
 fn candidate(mode: u8, param: usize, mut buf: Vec<u8>) -> Vec<u8> {
     let payload = if mode == 9 || mode == 10 {
         model::text::<false>(&mut buf, &[])
@@ -194,10 +323,22 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
                 prev = i + 1;
             }
         }
-        best = sparse;
-        if rare < 32 {
-            return best;
+        if sparse.len() < best.len() {
+            best = sparse;
         }
+    }
+    // Try sparse-position coding up to 25% exceptions. The density test above
+    // uses the frequency table already built for method selection, so files
+    // that are not sparse pay for no extra scan.
+    if rare * 4 < d.len() {
+        if let Some(rice) = rice_sparse(d, common as u8, best.len()) {
+            if rice.len() < best.len() {
+                best = rice;
+            }
+        }
+    }
+    if rare < 32 {
+        return best;
     }
     let step = period(d);
     if let Some(tokens) = repeat::encode(d) {
@@ -343,6 +484,9 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
         let mut tokens = vec![0; len];
         model::run::<true>(&mut tokens, &block[5..], 1)?;
         return repeat::decode(&tokens, n);
+    }
+    if mode == 15 {
+        return rice_restore(block, n);
     }
     let param = *block.get(1)?;
     let payload = &block[2..];
