@@ -1,6 +1,10 @@
 *
 !Cargo.toml
 !Cargo.lock
-!index.html
+!public/index.html
+!public/
+!public/**
+!public/fonts/
+!public/fonts/**
 !src/
 !src/**

@@ -73,7 +73,37 @@ fn main() {
                 req,
                 200,
                 "text/html; charset=utf-8",
-                include_bytes!("../index.html").to_vec(),
+                include_bytes!("../public/index.html").to_vec(),
+            ),
+            (Method::Get, "/style.css") => send(
+                req,
+                200,
+                "text/css; charset=utf-8",
+                include_bytes!("../public/style.css").to_vec(),
+            ),
+            (Method::Get, "/app.js") => send(
+                req,
+                200,
+                "text/javascript; charset=utf-8",
+                include_bytes!("../public/app.js").to_vec(),
+            ),
+            (Method::Get, "/fonts/handjet-medium-500.ttf") => send(
+                req,
+                200,
+                "font/ttf",
+                include_bytes!("../public/fonts/handjet-medium-500.ttf").to_vec(),
+            ),
+            (Method::Get, "/fonts/handjet-semibold-600.ttf") => send(
+                req,
+                200,
+                "font/ttf",
+                include_bytes!("../public/fonts/handjet-semibold-600.ttf").to_vec(),
+            ),
+            (Method::Get, "/fonts/handjet-bold-700.ttf") => send(
+                req,
+                200,
+                "font/ttf",
+                include_bytes!("../public/fonts/handjet-bold-700.ttf").to_vec(),
             ),
             (Method::Get, "/v1/health") => {
                 send(req, 200, "application/json", br#"{"status":"ok"}"#.to_vec())
