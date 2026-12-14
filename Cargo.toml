@@ -1,0 +1,11 @@
+[package]
+name = "sloy"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+tiny_http = "0.12"
+crc32fast = "1"
+
+[profile.release]
+lto = "thin"

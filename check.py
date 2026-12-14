@@ -1,0 +1,50 @@
+"""Run against a local server. Optional arguments: paths to real test files."""
+import hashlib, json, os, random, struct, sys, time, urllib.request, urllib.error
+from pathlib import Path
+
+base = os.environ.get('URL', 'http://127.0.0.1:8080') + '/v1/'
+
+def post(method, data):
+    start = time.perf_counter()
+    req = urllib.request.Request(base + method, data, {'Content-Type': 'application/octet-stream'})
+    with urllib.request.urlopen(req, timeout=220) as r:
+        assert r.status == 200 and r.headers.get_content_type() == 'application/octet-stream'
+        return r.read(), round((time.perf_counter() - start)*1000)
+
+def samples():
+    if len(sys.argv)>1:
+        for path in sys.argv[1:]:
+            yield path, Path(path).read_bytes()
+        return
+    rng = random.Random(42)
+    yield 'empty', b''
+    yield 'one', b'\xff'
+    yield 'zeros', bytes(262144)
+    yield 'sparse', rng.randbytes(16)+bytes(20000)+b'x'+bytes(80000)
+    yield 'random', rng.randbytes(65536)
+    yield 'text', Path('src/codec.rs').read_bytes()
+    yield 'json', json.dumps([{'id':i,'value':'длинная строка для проверки повторений','key':i%50} for i in range(1000)],ensure_ascii=False).encode()
+    yield 'repeat', b'abcde'*50000
+    yield 'csv', rng.randbytes(16)+''.join(f'{i},Москва,{rng.randrange(5000)},2026-05-{i%28+1:02}\r\n' for i in range(12000)).encode()
+    yield 'records', b''.join(struct.pack('<IIII', i, i*20, rng.randrange(1000), i%5) for i in range(25600))
+    yield 'blocks', rng.randbytes(1048576)+b'hello'*2000
+
+assert json.load(urllib.request.urlopen(base+'health')) == {'status':'ok'}
+assert post('decompress', post('compress', iter([b'ab',b'cd']))[0])[0]==b'abcd'
+archives=[]
+for name,data in samples():
+    arc,ms=post('compress',data)
+    assert len(arc)<=len(data)+12
+    archives.append((name,len(data),hashlib.sha256(data).digest(),arc,ms))
+print('file input archive ratio encode_ms decode_ms')
+for name,n,digest,arc,ms in reversed(archives):
+    decoded,dt=post('decompress',arc)
+    assert hashlib.sha256(decoded).digest()==digest,name
+    print(name,n,len(arc),round(n/len(arc),3),ms,dt)
+print('total ratio',round(sum(x[1] for x in archives)/sum(len(x[3]) for x in archives),3))
+for bad in (b'',b'not an archive',b'SL1',arc[:-1],arc+b'x'):
+    try:
+        post('decompress',bad)
+        raise AssertionError('invalid archive accepted')
+    except urllib.error.HTTPError as e:
+        assert e.code==400 and json.load(e)['error']['code']=='bad_archive'
