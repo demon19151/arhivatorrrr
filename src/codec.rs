@@ -49,6 +49,16 @@ fn delta_records(data: &[u8], step: usize) -> Vec<u8> {
     columns(&buf, step, false)
 }
 
+// XOR adjacent fixed-width records. High bytes of slowly changing integers
+// then become zero without introducing cross-byte carry propagation.
+fn xor_records(data: &[u8], step: usize) -> Vec<u8> {
+    let mut out = data.to_vec();
+    for i in step..data.len() {
+        out[i] ^= data[i - step];
+    }
+    out
+}
+
 // Use differences only where the empirical byte distribution becomes cheaper.
 fn mixed_columns(data: &[u8], step: usize) -> Option<Vec<u8>> {
     let mut out = vec![0u8; step.div_ceil(8)];
@@ -308,6 +318,8 @@ fn candidate(mode: u8, param: usize, buf: &[u8], best: usize) -> Option<Vec<u8>>
         model::text_compact_encode(buf, limit)?
     } else if mode == 9 || mode == 10 {
         model::text_encode(buf, limit)?
+    } else if mode == 22 {
+        model::run_encode(buf, 1, limit)?
     } else {
         model::run_encode(buf, if mode == 3 { param } else { 1 }, limit)?
     };
@@ -455,6 +467,36 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             }
         }
     }
+    if !binary && trial && d.len() >= 4096 {
+        let letters = freq[b'a' as usize..=b'z' as usize]
+            .iter()
+            .chain(&freq[b'A' as usize..=b'Z' as usize])
+            .chain(&freq[128..])
+            .sum::<usize>();
+        let spaces = freq[b' ' as usize]
+            + freq[b'\t' as usize]
+            + freq[b'\r' as usize]
+            + freq[b'\n' as usize];
+        if letters * 2 >= d.len() && spaces >= d.len() / 100 {
+            if let Some(tokens) =
+                repeat::encode_short(d).filter(|tokens| tokens.len() * 5 < d.len() * 4)
+            {
+                let token_len = tokens.len();
+                let compressed = model::text_compact_encode(&tokens, best.len().saturating_sub(9));
+                let (mode, payload) = match compressed {
+                    Some(payload) => (19, payload),
+                    None => (21, tokens),
+                };
+                if payload.len() + 9 < best.len() {
+                    best.clear();
+                    best.push(mode);
+                    best.extend((d.len() as u32).to_le_bytes());
+                    best.extend((token_len as u32).to_le_bytes());
+                    best.extend(payload);
+                }
+            }
+        }
+    }
     if let Some(tokens) = repeat::encode(d) {
         let reduced = tokens.len() * 4 < d.len() || (!trial && tokens.len() * 2 < d.len());
         let limit = tokens.len().min(best.len().saturating_sub(5));
@@ -567,6 +609,28 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             jobs.push((9, 1, None));
         }
     }
+    let mut record_widths = Vec::new();
+    if binary && trial && d.len() >= 4096 {
+        for width in [4usize, 8, 12, 16, 20, 24, 32, 40, 48, 64] {
+            if width > d.len() / 4 || d.len() / width < 32 {
+                continue;
+            }
+            let rows = d.len() / width;
+            let mut aligned = 0usize;
+            let mut nearby = 0usize;
+            for row in 1..rows.min(64) {
+                let i = row * width;
+                aligned += usize::from(matches!(d[i - 1], 0 | 10 | 13));
+                for offset in 2..=4.min(width) {
+                    nearby += usize::from(matches!(d[i - offset], 0 | 10 | 13));
+                }
+            }
+            if aligned < 3 || aligned * 2 < nearby {
+                continue;
+            }
+            record_widths.push((aligned * 1024 / (nearby + 1) + aligned, width));
+        }
+    }
     // Large models can use over 100 MiB each. Keep the original two-worker
     // ceiling there for text models, but allow four smaller models at once.
     let workers = if jobs.len() > 1 && d.len() >= 4096 {
@@ -604,6 +668,18 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
     if let Some(w) = winner.filter(|w| w.len() < best.len()) {
         best = w
     }
+    record_widths.sort_unstable_by_key(|&(score, _)| std::cmp::Reverse(score));
+    record_widths.truncate(2);
+    for (_, width) in record_widths {
+        let transformed = xor_records(d, width);
+        if let Some(payload) = model::run_encode(&transformed, 1, best.len().saturating_sub(2)) {
+            if payload.len() + 2 < best.len() {
+                best.clear();
+                best.extend([22, width as u8]);
+                best.extend(payload);
+            }
+        }
+    }
     best
 }
 fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
@@ -637,6 +713,37 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
     }
     if mode == 18 {
         return restore_mask(block, n);
+    }
+    if mode == 19 || mode == 21 {
+        let original_len = num(block.get(1..)?)?;
+        let token_len = num(block.get(5..)?)?;
+        if original_len != n || token_len >= n {
+            return None;
+        }
+        let payload = block.get(9..)?;
+        let tokens = if mode == 19 {
+            let mut tokens = vec![0; token_len];
+            model::text_compact::<true>(&mut tokens, payload)?;
+            tokens
+        } else {
+            if payload.len() != token_len {
+                return None;
+            }
+            payload.to_vec()
+        };
+        return repeat::decode_short(&tokens, n);
+    }
+    if mode == 22 {
+        let width = *block.get(1)? as usize;
+        if !(4..=64).contains(&width) || !n.is_multiple_of(width) {
+            return None;
+        }
+        let mut buf = vec![0; n];
+        model::run::<true>(&mut buf, block.get(2..)?, 1)?;
+        for i in width..n {
+            buf[i] ^= buf[i - width];
+        }
+        return Some(buf);
     }
     let param = *block.get(1)?;
     let payload = &block[2..];
@@ -678,7 +785,7 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
             model::text_compact::<true>(&mut buf, payload)?;
             Some(buf)
         }
-        3..=6 | 11..=13 => {
+        3..=6 | 11..=13 | 20 => {
             let extra = match mode {
                 6 => 5,
                 13 => step.div_ceil(8),

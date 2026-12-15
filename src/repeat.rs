@@ -7,29 +7,37 @@ fn number(out: &mut Vec<u8>, mut v: usize) {
     out.push(v as u8)
 }
 pub fn encode(d: &[u8]) -> Option<Vec<u8>> {
-    if d.len() < 256 {
+    encode_min(d, 32)
+}
+
+pub fn encode_short(d: &[u8]) -> Option<Vec<u8>> {
+    encode_min(d, 8)
+}
+
+fn encode_min(d: &[u8], min_len: usize) -> Option<Vec<u8>> {
+    if d.len() < min_len * 4 || d.len() < 8 {
         return None;
     }
     let mut seen = vec![0usize; d.len().next_power_of_two().min(1 << 18)];
     let mut out = Vec::new();
     let (mut start, mut i) = (0, 0);
-    while i + 32 <= d.len() {
+    while i + min_len <= d.len() {
         let key = u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
         let k = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (seen.len() - 1);
         let j = seen[k];
         seen[k] = i;
-        if i == j || d[j..j + 32] != d[i..i + 32] {
+        if i == j || d[j..j + min_len] != d[i..i + min_len] {
             i += 1;
             continue;
         }
-        let mut len = 32;
+        let mut len = min_len;
         while i + len < d.len() && d[j + len] == d[i + len] {
             len += 1
         }
         number(&mut out, i - start);
         out.extend(&d[start..i]);
         number(&mut out, i - j);
-        number(&mut out, len - 32);
+        number(&mut out, len - min_len);
         i += len;
         start = i;
     }
@@ -55,19 +63,28 @@ fn read(src: &mut &[u8]) -> Option<usize> {
     None
 }
 pub fn decode(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
+    decode_min(&mut src, n, 32)
+}
+
+pub fn decode_short(src: &[u8], n: usize) -> Option<Vec<u8>> {
+    let mut src = src;
+    decode_min(&mut src, n, 8)
+}
+
+fn decode_min(src: &mut &[u8], n: usize, min_len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(n);
     while !src.is_empty() {
-        let count = read(&mut src)?;
+        let count = read(src)?;
         if count > n - out.len() {
             return None;
         }
         out.extend(src.get(..count)?);
-        src = &src[count..];
+        *src = &src[count..];
         if src.is_empty() {
             break;
         }
-        let dist = read(&mut src)?;
-        let len = 32 + read(&mut src)?;
+        let dist = read(src)?;
+        let len = min_len + read(src)?;
         if dist == 0 || dist > out.len() || len > n - out.len() {
             return None;
         }
