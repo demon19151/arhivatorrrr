@@ -210,12 +210,13 @@ fn rice_restore(block: &[u8], size: usize) -> Option<Vec<u8>> {
 }
 
 fn candidate(mode: u8, param: usize, mut buf: Vec<u8>) -> Vec<u8> {
-    let payload = if mode == 9 || mode == 10 {
-        model::text::<false>(&mut buf, &[])
+    let payload = if mode == 16 {
+        model::text_compact::<false>(&mut buf, &[]).unwrap()
+    } else if mode == 9 || mode == 10 {
+        model::text::<false>(&mut buf, &[]).unwrap()
     } else {
-        model::run::<false>(&mut buf, &[], if mode == 3 { param } else { 1 })
-    }
-    .unwrap();
+        model::run::<false>(&mut buf, &[], if mode == 3 { param } else { 1 }).unwrap()
+    };
     let mut out = Vec::with_capacity(payload.len() + 2);
     out.extend([mode, param as u8]);
     out.extend(payload);
@@ -341,6 +342,7 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         return best;
     }
     let step = period(d);
+    let binary = freq[..9].iter().sum::<usize>() > d.len() / 100;
     if let Some(tokens) = repeat::encode(d) {
         let reduced = tokens.len() * 4 < d.len() || (!trial && tokens.len() * 2 < d.len());
         let mut block = vec![7];
@@ -383,7 +385,6 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             return best;
         }
     }
-    let binary = freq[..9].iter().sum::<usize>() > d.len() / 100;
     let mut jobs = Vec::new();
     let mut test = |mode, param, buf| jobs.push((mode, param, buf));
     if trial || !binary || step == 1 || rare * 50 < d.len() {
@@ -400,6 +401,19 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         }
         test(5, step, columns(d, step, true));
     } else if !binary && trial {
+        let letters = freq[b'a' as usize..=b'z' as usize]
+            .iter()
+            .chain(&freq[b'A' as usize..=b'Z' as usize])
+            .chain(&freq[128..])
+            .sum::<usize>();
+        let spaces = freq[b' ' as usize]
+            + freq[b'\t' as usize]
+            + freq[b'\r' as usize]
+            + freq[b'\n' as usize];
+        let compact_text = d.len() >= 4096 && letters * 2 >= d.len() && spaces >= d.len() / 100;
+        if compact_text {
+            test(16, 1, d.to_vec());
+        }
         let json = d.iter().take(128).any(|&b| b == b'{') && freq[b':' as usize] > 5;
         let mut structured = false;
         if json {
@@ -436,7 +450,7 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         };
         if fields::numbers::<false>(&mut digits) > threshold {
             test(12, 1, digits);
-        } else if !structured || json {
+        } else if (!structured || json) && (!compact_text || json) {
             test(9, 1, d.to_vec())
         }
     }
@@ -521,6 +535,11 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
             if mode == 10 {
                 return fields::restore(&buf, param);
             }
+            Some(buf)
+        }
+        16 => {
+            let mut buf = vec![0; n];
+            model::text_compact::<true>(&mut buf, payload)?;
             Some(buf)
         }
         3..=6 | 11..=13 => {

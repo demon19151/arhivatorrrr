@@ -93,6 +93,10 @@ pub fn text<const READ: bool>(data: &mut [u8], input: &[u8]) -> Option<Vec<u8>> 
     predict::<READ, 14>(data, input, 1)
 }
 
+pub fn text_compact<const READ: bool>(data: &mut [u8], input: &[u8]) -> Option<Vec<u8>> {
+    predict::<READ, 12>(data, input, 1)
+}
+
 fn predict<const READ: bool, const N: usize>(
     data: &mut [u8],
     input: &[u8],
