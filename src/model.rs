@@ -7,6 +7,32 @@ struct Range<'a> {
     output: Vec<u8>,
 }
 impl Range<'_> {
+    fn new<const READ: bool>(input: &[u8]) -> Option<Range<'_>> {
+        let mut r = Range {
+            lo: 0,
+            hi: u32::MAX,
+            code: 0,
+            input,
+            output: vec![],
+        };
+        if READ {
+            r.code = u32::from_be_bytes(input.get(..4)?.try_into().ok()?);
+            r.input = &input[4..];
+        }
+        Some(r)
+    }
+
+    fn finish<const READ: bool>(mut self) -> Option<Vec<u8>> {
+        if READ {
+            if !self.input.is_empty() || self.code != self.lo {
+                return None;
+            }
+        } else {
+            self.output.extend(self.lo.to_be_bytes());
+        }
+        Some(self.output)
+    }
+
     #[inline(always)]
     fn bit<const READ: bool>(&mut self, p: u32, actual: usize) -> Option<usize> {
         let mid = self.lo + (((self.hi - self.lo) as u64 * p as u64) >> 16) as u32;
@@ -32,6 +58,62 @@ impl Range<'_> {
         }
         Some(bit)
     }
+}
+
+// Encode a mask given the number of set bits. For clustered exceptions the
+// two contexts count transitions from 0 and 1, with implicit zeros at both ends.
+pub fn occupancy<const READ: bool>(
+    mask: &mut [u8],
+    input: &[u8],
+    count: usize,
+    runs: usize,
+    tail: usize,
+) -> Option<Vec<u8>> {
+    let mut r = Range::new::<READ>(input)?;
+    let mut remaining = [mask.len(), 0];
+    let mut ones = [count, 0];
+    if runs != 0 {
+        if tail > 1 || runs < tail {
+            return None;
+        }
+        remaining = [
+            mask.len().checked_sub(count)?.checked_add(1 - tail)?,
+            count.checked_sub(1)?.checked_add(tail)?,
+        ];
+        ones = [runs, count.checked_sub(runs)?];
+    }
+    let mut prev = 0;
+    let mut total = 0;
+    for value in mask {
+        let n = remaining[prev];
+        let k = ones[prev];
+        if n == 0 || k > n {
+            return None;
+        }
+        let bit = if k == 0 || k == n {
+            usize::from(k != 0)
+        } else {
+            let p = (((k as u64) << 16) + n as u64 / 2) / n as u64;
+            r.bit::<READ>(p.clamp(1, 65535) as u32, *value as usize)?
+        };
+        *value = bit as u8;
+        total += bit;
+        remaining[prev] -= 1;
+        ones[prev] -= bit;
+        if runs != 0 {
+            prev = bit;
+        }
+    }
+    if total != count || ones != [0, 0] {
+        return None;
+    }
+    if runs != 0 && prev != tail {
+        return None;
+    }
+    if runs != 0 && prev != tail {
+        return None;
+    }
+    r.finish::<READ>()
 }
 
 // Two 8-bit counts per node. Discount old evidence when a run breaks.
@@ -86,34 +168,77 @@ fn hash(x: u64) -> usize {
 }
 
 pub fn run<const READ: bool>(data: &mut [u8], input: &[u8], stride: usize) -> Option<Vec<u8>> {
-    predict::<READ, 10>(data, input, stride)
+    predict::<READ, 10, _>(&mut MutableData(data), input, stride, usize::MAX)
 }
 
 pub fn text<const READ: bool>(data: &mut [u8], input: &[u8]) -> Option<Vec<u8>> {
-    predict::<READ, 14>(data, input, 1)
+    predict::<READ, 14, _>(&mut MutableData(data), input, 1, usize::MAX)
 }
 
 pub fn text_compact<const READ: bool>(data: &mut [u8], input: &[u8]) -> Option<Vec<u8>> {
-    predict::<READ, 12>(data, input, 1)
+    predict::<READ, 12, _>(&mut MutableData(data), input, 1, usize::MAX)
 }
 
-fn predict<const READ: bool, const N: usize>(
-    data: &mut [u8],
+pub fn run_encode(data: &[u8], stride: usize, limit: usize) -> Option<Vec<u8>> {
+    predict::<false, 10, _>(&mut SourceData(data), &[], stride, limit)
+}
+
+pub fn text_encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    predict::<false, 14, _>(&mut SourceData(data), &[], 1, limit)
+}
+
+pub fn text_compact_encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    predict::<false, 12, _>(&mut SourceData(data), &[], 1, limit)
+}
+
+trait PredictionData {
+    fn len(&self) -> usize;
+    fn get(&self, index: usize) -> u8;
+    fn set(&mut self, index: usize, value: u8);
+}
+
+struct MutableData<'a>(&'a mut [u8]);
+impl PredictionData for MutableData<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> u8 {
+        self.0[index]
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: usize, value: u8) {
+        self.0[index] = value;
+    }
+}
+
+struct SourceData<'a>(&'a [u8]);
+impl PredictionData for SourceData<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> u8 {
+        self.0[index]
+    }
+
+    #[inline(always)]
+    fn set(&mut self, _index: usize, _value: u8) {}
+}
+
+fn predict<const READ: bool, const N: usize, D: PredictionData>(
+    data: &mut D,
     input: &[u8],
     stride: usize,
+    limit: usize,
 ) -> Option<Vec<u8>> {
     let rich = N == 14;
-    let mut r = Range {
-        lo: 0,
-        hi: u32::MAX,
-        code: 0,
-        input,
-        output: vec![],
-    };
-    if READ {
-        r.code = u32::from_be_bytes(input.get(..4)?.try_into().ok()?);
-        r.input = &input[4..]
-    }
+    let mut r = Range::new::<READ>(input)?;
     let t = tables();
     let size = data.len().next_power_of_two().clamp(4096, 1 << 17);
     let mut nodes = vec![[0u16; 16]; size * 2 * (N - 1)];
@@ -123,6 +248,10 @@ fn predict<const READ: bool, const N: usize>(
     let (mut history, mut types, mut word, mut prev_word) = (0u64, 0u64, 0u64, 0u64);
     let (mut pos, mut length) = (0usize, 0usize);
     for i in 0..data.len() {
+        // Bytes already emitted and the final four bytes cannot be reclaimed.
+        if !READ && i % 128 == 0 && r.output.len() + 4 >= limit {
+            return None;
+        }
         let last = (history & 255) as usize;
         let key = (hash(history & 0xffffffffff) >> 16) & (matches.len() - 1);
         if length == 0 {
@@ -132,9 +261,9 @@ fn predict<const READ: bool, const N: usize>(
             }
         }
         matches[key] = i;
-        let predicted = data[pos] as usize;
+        let predicted = data.get(pos) as usize;
         let above = if i >= stride {
-            data[i - stride] as u64
+            data.get(i - stride) as u64
         } else {
             0
         };
@@ -157,6 +286,8 @@ fn predict<const READ: bool, const N: usize>(
             (types & 0xfff) ^ (history & 0xffff00),
             older_word.wrapping_mul(101) ^ prev_word.wrapping_mul(997) ^ word,
         ];
+        let pair = class(last as u8) * 16 + class((history >> 8) as u8);
+        let actual = data.get(i) as usize;
         let mut prefix = 1usize;
         let mut index = [0; N];
         let mut matched = length > 0;
@@ -186,41 +317,37 @@ fn predict<const READ: bool, const N: usize>(
                 x[N - 1] = (340 + length.ilog2().min(10) as i32 * 80)
                     * if predicted >> shift & 1 == 1 { 1 } else { -1 }
             }
-            let groups = [
-                last,
-                256 + prefix,
-                512 + class(last as u8) * 16 + class((history >> 8) as u8),
-                768 + shift * 16
-                    + if matched {
-                        1 + length.ilog2().min(14) as usize
-                    } else {
-                        0
-                    },
-            ];
+            let group = shift * 16
+                + if matched {
+                    1 + length.ilog2().min(14) as usize
+                } else {
+                    0
+                };
+            let groups = [last, 256 + prefix, 512 + pair, 768 + group];
             let mut dot = 0;
             for k in groups {
                 for j in 0..N {
-                    dot += weights[k][j] * x[j]
+                    dot += weights[k][j] * x[j];
                 }
             }
             let p = t.squash[((dot >> 12) + 1536).clamp(0, 3072) as usize];
-            let bit = r.bit::<READ>(p, (data[i] as usize >> shift) & 1)?;
+            let bit = r.bit::<READ>(p, (actual >> shift) & 1)?;
             let err = (bit as i32 * 65536 - p as i32) >> if rich { 6 } else { 4 };
             for j in 0..N {
                 let delta = (err * x[j] + 32768) >> 16;
                 for k in groups {
-                    weights[k][j] = (weights[k][j] + delta).clamp(-16384, 16384)
+                    weights[k][j] = (weights[k][j] + delta).clamp(-16384, 16384);
                 }
                 if j < N - 1 {
                     let state = &mut nodes[index[j]][node];
-                    *state = t.next[*state as usize][bit]
+                    *state = t.next[*state as usize][bit];
                 }
             }
             prefix = prefix * 2 + bit;
             matched &= predicted >> shift & 1 == bit;
         }
         let c = prefix as u8;
-        data[i] = c;
+        data.set(i, c);
         if matched {
             length += 1;
             pos += 1
@@ -237,12 +364,6 @@ fn predict<const READ: bool, const N: usize>(
             word = 0
         }
     }
-    if READ {
-        if !r.input.is_empty() || r.code != r.lo {
-            return None;
-        }
-    } else {
-        r.output.extend(r.lo.to_be_bytes())
-    }
-    Some(r.output)
+    r.finish::<READ>()
+        .filter(|bytes| READ || bytes.len() < limit)
 }

@@ -29,9 +29,21 @@ def samples():
     for _ in range(3200):
         sparse[rng.randrange(len(sparse))] = rng.randrange(1, 256)
     yield 'sparse-random-gaps', bytes(sparse)
+    bursts = bytearray(16384)
+    for start in (0, 1600, 4567, 15200, len(bursts)-96):
+        bursts[start:start+96] = bytes([7, 11, 31, 11])*24
+    yield 'sparse-bursts', bytes(bursts)
+    yield 'sparse-constant', bytes(1 if i%71==0 else 255 for i in range(16384))
+    burst_edges = bytearray(16384)
+    burst_edges[:73] = b'\x07' * 73
+    burst_edges[-91:] = b'\x0b' * 91
+    yield 'sparse-burst-edges', bytes(burst_edges)
     yield 'random', rng.randbytes(65536)
     yield 'text', Path('src/codec.rs').read_bytes()
     yield 'json', json.dumps([{'id':i,'value':'длинная строка для проверки повторений','key':i%50} for i in range(1000)],ensure_ascii=False).encode()
+    rows = [{'id':f'X{i:04}', 'meta':{'count':110-i, 'label':'город, "А"\\Б'},
+             'value':['', 'текст', 'x,y'][i%3], 'negative':-700+i*13, 'flag':i%2==0} for i in range(100)]
+    yield 'json-template', json.dumps({'rows':rows}, ensure_ascii=False, indent=2).replace('\n','\r\n').encode()
     yield 'repeat', b'abcde'*50000
     yield 'csv', rng.randbytes(16)+''.join(f'{i},Москва,{rng.randrange(5000)},2026-05-{i%28+1:02}\r\n' for i in range(12000)).encode()
     yield 'records', b''.join(struct.pack('<IIII', i, i*20, rng.randrange(1000), i%5) for i in range(25600))

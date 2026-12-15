@@ -1,7 +1,7 @@
 pub const LIMIT: usize = 100 << 20;
 pub const HEADER: usize = 12;
 use crate::repeat;
-use crate::{fields, model};
+use crate::{fields, json, model};
 const BLOCK: usize = 1 << 20;
 
 fn period(d: &[u8]) -> usize {
@@ -209,18 +209,136 @@ fn rice_restore(block: &[u8], size: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn candidate(mode: u8, param: usize, mut buf: Vec<u8>) -> Vec<u8> {
-    let payload = if mode == 16 {
-        model::text_compact::<false>(&mut buf, &[]).unwrap()
-    } else if mode == 9 || mode == 10 {
-        model::text::<false>(&mut buf, &[]).unwrap()
+// The last bytes of a sparse block hold the exception values, separately
+// from the arithmetic-coded positions. Runs help with bursts of nonzero data.
+fn sparse_mask(data: &[u8], common: u8, count: usize) -> Option<Vec<u8>> {
+    let mut mask = Vec::with_capacity(data.len());
+    let mut values = Vec::with_capacity(count);
+    let mut runs = 0usize;
+    for &b in data {
+        if b != common {
+            runs += usize::from(mask.last() != Some(&1));
+            values.push(b);
+        }
+        mask.push(u8::from(b != common));
+    }
+    if runs <= 1 {
+        return None;
+    }
+    let tail = usize::from(mask.last() == Some(&1));
+    let mut positions = model::occupancy::<false>(&mut mask, &[], count, 0, 0)?;
+    let mut clustered_mask = mask.clone();
+    let mut out = vec![18, common, 0];
+    out.extend((count as u32).to_le_bytes());
+    if values.iter().all(|&v| v == values[0]) {
+        out[2] |= 2;
+        values.truncate(1);
+    } else if count >= 64 {
+        let mut seen = [false; 256];
+        for &value in values.iter().take(256) {
+            seen[value as usize] = true;
+        }
+        if seen.iter().filter(|&&b| b).count() * 2 < count.min(256) {
+            if let Some(coded) =
+                model::run_encode(&values, 1, count - 8).filter(|encoded| encoded.len() + 4 < count)
+            {
+                out[2] |= 4;
+                out.extend((coded.len() as u32).to_le_bytes());
+                values = coded;
+            }
+        }
+    }
+    if runs > tail {
+        let clustered = model::occupancy::<false>(&mut clustered_mask, &[], count, runs, tail)?;
+        if clustered.len() + 4 < positions.len() {
+            positions = clustered;
+            out[2] |= 1;
+            out[2] |= (tail as u8) << 3;
+            out.extend((runs as u32).to_le_bytes());
+        }
+    }
+    out.extend(positions);
+    out.extend(values);
+    Some(out)
+}
+
+fn restore_mask(block: &[u8], n: usize) -> Option<Vec<u8>> {
+    let common = *block.get(1)?;
+    let flags = *block.get(2)?;
+    let count = num(block.get(3..)?)?;
+    if flags & !15 != 0
+        || (flags & 6 == 6)
+        || (flags & 8 != 0 && flags & 1 == 0)
+        || count == 0
+        || count >= n.div_ceil(4)
+    {
+        return None;
+    }
+    let mut rest = &block[7..];
+    let runs = if flags & 1 != 0 {
+        let runs = num(rest)?;
+        if runs <= usize::from(flags & 8 != 0) || runs > count {
+            return None;
+        }
+        rest = &rest[4..];
+        runs
     } else {
-        model::run::<false>(&mut buf, &[], if mode == 3 { param } else { 1 }).unwrap()
+        0
+    };
+    let len = if flags & 4 != 0 {
+        let len = num(rest)?;
+        rest = &rest[4..];
+        if len >= count {
+            return None;
+        }
+        len
+    } else if flags & 2 != 0 {
+        1
+    } else {
+        count
+    };
+    let (positions, raw) = rest.split_at(rest.len().checked_sub(len)?);
+    let mut out = vec![0; n];
+    model::occupancy::<true>(
+        &mut out,
+        positions,
+        count,
+        runs,
+        usize::from(flags & 8 != 0),
+    )?;
+    let mut decoded;
+    let values = if flags & 4 != 0 {
+        decoded = vec![0; count];
+        model::run::<true>(&mut decoded, raw, 1)?;
+        &decoded[..]
+    } else {
+        raw
+    };
+    let mut i = 0;
+    for b in &mut out {
+        if *b == 0 {
+            *b = common;
+        } else {
+            *b = *values.get(i)?;
+            i += usize::from(flags & 2 == 0);
+        }
+    }
+    Some(out)
+}
+
+fn candidate(mode: u8, param: usize, buf: &[u8], best: usize) -> Option<Vec<u8>> {
+    let limit = best.checked_sub(2)?;
+    let payload = if mode == 16 {
+        model::text_compact_encode(buf, limit)?
+    } else if mode == 9 || mode == 10 {
+        model::text_encode(buf, limit)?
+    } else {
+        model::run_encode(buf, if mode == 3 { param } else { 1 }, limit)?
     };
     let mut out = Vec::with_capacity(payload.len() + 2);
     out.extend([mode, param as u8]);
     out.extend(payload);
-    out
+    Some(out)
 }
 // Group equal fields of rectangular text, preserving every separator.
 fn table(d: &[u8], sep: u8) -> Option<Vec<u8>> {
@@ -337,31 +455,46 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
                 best = rice;
             }
         }
+        if rare >= 8 {
+            if let Some(mask) = sparse_mask(d, common as u8, rare).filter(|m| m.len() < best.len())
+            {
+                best = mask;
+            }
+        }
     }
     if rare < 32 {
         return best;
     }
-    let step = period(d);
     let binary = freq[..9].iter().sum::<usize>() > d.len() / 100;
+    let is_json = !binary && d.iter().take(128).any(|&b| b == b'{') && freq[b':' as usize] > 5;
+    // Try the template before the repeat shortcut: repeated keys can obscure
+    // a much shorter sequence of column values.
+    if is_json {
+        if let Some(buf) = json::transform(d) {
+            if let Some(payload) = model::run_encode(&buf, 1, best.len().saturating_sub(5)) {
+                best.clear();
+                best.push(17);
+                best.extend((buf.len() as u32).to_le_bytes());
+                best.extend(payload);
+            }
+        }
+    }
     if let Some(tokens) = repeat::encode(d) {
         let reduced = tokens.len() * 4 < d.len() || (!trial && tokens.len() * 2 < d.len());
-        let mut block = vec![7];
-        block.extend((tokens.len() as u32).to_le_bytes());
-        let mut buf = tokens;
-        let compressed = model::run::<false>(&mut buf, &[], 1).unwrap();
-        if compressed.len() < buf.len() {
-            block.extend(compressed)
-        } else {
-            block[0] = 8;
-            block.extend(buf)
-        }
-        if block.len() < best.len() {
-            best = block
+        let limit = tokens.len().min(best.len().saturating_sub(5));
+        let compressed = model::run_encode(&tokens, 1, limit);
+        let payload = compressed.as_deref().unwrap_or(&tokens);
+        if payload.len() + 5 < best.len() {
+            best.clear();
+            best.push(if compressed.is_some() { 7 } else { 8 });
+            best.extend((tokens.len() as u32).to_le_bytes());
+            best.extend_from_slice(payload);
         }
         if reduced {
             return best;
         }
     }
+    let step = period(d);
     if step == 1
         && d.len() > 8192
         && freq
@@ -386,20 +519,24 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         }
     }
     let mut jobs = Vec::new();
-    let mut test = |mode, param, buf| jobs.push((mode, param, buf));
+    macro_rules! test {
+        ($mode:expr, $param:expr, $buf:expr) => {
+            jobs.push(($mode, $param, Some($buf)))
+        };
+    }
     if trial || !binary || step == 1 || rare * 50 < d.len() {
-        test(3, step, d.to_vec())
+        jobs.push((3, step, None));
     }
     if binary && step > 1 && rare * 50 >= d.len() {
         if trial {
-            test(4, step, columns(d, step, false));
+            test!(4, step, columns(d, step, false));
             if let Some(buf) = mixed_columns(d, step) {
-                test(13, step, buf)
+                test!(13, step, buf)
             } else {
-                test(11, step, delta_records(d, step))
+                test!(11, step, delta_records(d, step))
             }
         }
-        test(5, step, columns(d, step, true));
+        test!(5, step, columns(d, step, true));
     } else if !binary && trial {
         let letters = freq[b'a' as usize..=b'z' as usize]
             .iter()
@@ -412,13 +549,13 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             + freq[b'\n' as usize];
         let compact_text = d.len() >= 4096 && letters * 2 >= d.len() && spaces >= d.len() / 100;
         if compact_text {
-            test(16, 1, d.to_vec());
+            jobs.push((16, 1, None));
         }
-        let json = d.iter().take(128).any(|&b| b == b'{') && freq[b':' as usize] > 5;
+        let json = is_json;
         let mut structured = false;
         if json {
             if let Some(buf) = fields::transpose(d, 0) {
-                test(10, 0, buf);
+                test!(10, 0, buf);
                 structured = true;
             }
         }
@@ -427,7 +564,7 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
                 continue;
             }
             if let Some(buf) = table(d, sep) {
-                test(6, sep as usize, buf);
+                test!(6, sep as usize, buf);
                 if !json && !d.contains(&b'"') {
                     structured = true;
                     break;
@@ -437,7 +574,7 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
                 continue;
             }
             if let Some(buf) = fields::transpose(d, sep) {
-                test(10, sep as usize, buf);
+                test!(10, sep as usize, buf);
                 structured = true;
                 break;
             }
@@ -449,33 +586,44 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             d.len() / 1000
         };
         if fields::numbers::<false>(&mut digits) > threshold {
-            test(12, 1, digits);
+            test!(12, 1, digits);
         } else if (!structured || json) && (!compact_text || json) {
-            test(9, 1, d.to_vec())
+            jobs.push((9, 1, None));
         }
     }
-    let parallel = jobs.len() > 1
-        && d.len() >= 16384
-        && std::thread::available_parallelism().is_ok_and(|p| p.get() > 1);
-    let choose = |jobs: Vec<(u8, usize, Vec<u8>)>| {
-        jobs.into_iter()
-            .map(|(m, p, b)| candidate(m, p, b))
-            .min_by_key(Vec::len)
+    // Large models can use over 100 MiB each. Keep the original two-worker
+    // ceiling there for text models, but allow four smaller models at once.
+    let workers = if jobs.len() > 1 && d.len() >= 4096 {
+        let cap = if d.len() <= 32768 || binary { 4 } else { 2 };
+        std::thread::available_parallelism().map_or(1, |p| p.get().min(cap).min(jobs.len()))
+    } else {
+        1
     };
-    let winner = if parallel {
-        let right = jobs.split_off(jobs.len().div_ceil(2));
+    let choose = |jobs: &[(u8, usize, Option<Vec<u8>>)]| {
+        let mut winner = None;
+        let mut limit = best.len();
+        for &(m, p, ref b) in jobs {
+            if let Some(block) = candidate(m, p, b.as_deref().unwrap_or(d), limit) {
+                limit = block.len();
+                winner = Some(block);
+            }
+        }
+        winner
+    };
+    let winner = if workers > 1 {
         std::thread::scope(|s| {
-            let worker = s.spawn(|| choose(jobs));
-            let other = choose(right);
-            worker
-                .join()
-                .unwrap()
+            let mut chunks = jobs.chunks(jobs.len().div_ceil(workers));
+            let last = chunks.next_back().unwrap();
+            let threads: Vec<_> = chunks.map(|chunk| s.spawn(move || choose(chunk))).collect();
+            let other = choose(last);
+            threads
                 .into_iter()
+                .filter_map(|thread| thread.join().unwrap())
                 .chain(other)
                 .min_by_key(Vec::len)
         })
     } else {
-        choose(jobs)
+        choose(&jobs)
     };
     if let Some(w) = winner.filter(|w| w.len() < best.len()) {
         best = w
@@ -501,6 +649,18 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
     }
     if mode == 15 {
         return rice_restore(block, n);
+    }
+    if mode == 17 {
+        let len = num(&block[1..])?;
+        if len >= n {
+            return None;
+        }
+        let mut buf = vec![0; len];
+        model::run::<true>(&mut buf, &block[5..], 1)?;
+        return json::restore(&buf, n);
+    }
+    if mode == 18 {
+        return restore_mask(block, n);
     }
     let param = *block.get(1)?;
     let payload = &block[2..];

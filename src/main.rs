@@ -4,6 +4,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 mod codec;
 mod fields;
+mod json;
 mod model;
 mod repeat;
 
