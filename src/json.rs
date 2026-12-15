@@ -8,6 +8,8 @@ const DICT: u8 = 2;
 const SERIES: u8 = 3;
 const FIXED: u8 = 4;
 const DELTAS: u8 = 5;
+const MAX_ROWS: usize = 1 << 16;
+const MAX_CELLS: usize = 1 << 20;
 
 fn row<'a>(data: &'a [u8], layout: &mut Vec<u8>, values: &mut Vec<&'a [u8]>) -> Option<usize> {
     layout.clear();
@@ -31,10 +33,10 @@ fn row<'a>(data: &'a [u8], layout: &mut Vec<u8>, values: &mut Vec<&'a [u8]>) -> 
             }
             b'"' => {
                 while *data.get(i)? != b'"' {
-                    i += if data[i] == b'\\' { 2 } else { 1 };
+                    i += if *data.get(i)? == b'\\' { 2 } else { 1 };
                 }
                 i += 1;
-                if data[i..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b':') {
+                if data.get(i..)?.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b':') {
                     continue;
                 }
                 (start + 1, i - 1)
@@ -63,6 +65,9 @@ fn row<'a>(data: &'a [u8], layout: &mut Vec<u8>, values: &mut Vec<&'a [u8]>) -> 
 
 fn number(s: &[u8]) -> Option<i64> {
     if !(1..=18).contains(&s.len()) || !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if s.len() > 1 && s[0] == b'0' {
         return None;
     }
     s.iter().try_fold(0i64, |n, &b| {
@@ -110,8 +115,22 @@ fn deltas(values: &[&[u8]]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(values.len() * 2 + 9);
     out.push(DELTAS);
     out.extend(previous.to_le_bytes());
+    if values[0].len() > 1 && values[0][0] == b'0' {
+        return None;
+    }
+    let sign = values[0].first() == Some(&b'-');
+    let width = values[0].len();
     for value in numbers {
         let value = value?;
+        if (value < 0) != sign
+            || if sign {
+                value.unsigned_abs().to_string().len() + 1 != width
+            } else {
+                value.to_string().len() != width
+            }
+        {
+            return None;
+        }
         let delta = value.checked_sub(previous)?;
         let zigzag = ((delta as u64) << 1) ^ ((delta >> 63) as u64);
         varint(&mut out, zigzag);
@@ -123,7 +142,7 @@ fn deltas(values: &[&[u8]]) -> Option<Vec<u8>> {
 // A minimum width reproduces both fixed-width IDs and natural digit growth.
 fn progression(values: &[&[u8]]) -> Option<(usize, i64, i64)> {
     let first = number(values[0])?;
-    let step = number(values[1])? - first;
+    let step = number(values[1])?.checked_sub(first)?;
     let width = values.iter().map(|s| s.len()).min()?;
     let mut expected = first;
     for &s in values {
@@ -156,11 +175,19 @@ fn column(out: &mut Vec<u8>, values: &mut [&[u8]]) {
         out.extend_from_slice(first);
         return;
     }
+    if values.iter().any(|s| s.len() < left) {
+        strings(out, values);
+        return;
+    }
     while left > 0 && first[left - 1].is_ascii_digit() {
         left -= 1;
     }
     let mut right = first.len() - left;
     for value in &values[1..] {
+        if value.len() < left {
+            strings(out, values);
+            return;
+        }
         right = first
             .iter()
             .rev()
@@ -245,27 +272,48 @@ pub fn transform(data: &[u8]) -> Option<Vec<u8>> {
                     .position(|c| !c.is_ascii_whitespace())?;
             (data[j] == b'{').then_some(j)
         })
-        .or_else(|| data.iter().position(|&b| b == b'{'))?;
-    if data[start..].contains(&0) {
+        .or_else(|| {
+            let (mut quoted, mut escaped) = (false, false);
+            for (i, &b) in data.iter().enumerate() {
+                if escaped {
+                    escaped = false;
+                } else if quoted && b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    quoted = !quoted;
+                } else if !quoted && b == b'{' {
+                    return Some(i);
+                }
+            }
+            None
+        })?;
+    if data.get(start..)?.contains(&0) {
         return None;
     }
     let mut template = Vec::new();
     let mut values = Vec::new();
-    let mut end = start + row(&data[start..], &mut template, &mut values)?;
+    let mut end = start.checked_add(row(data.get(start..)?, &mut template, &mut values)?)?;
     if values.is_empty() {
         return None;
     }
-    let next = end
-        + data[end..]
+    let end_slice = data.get(end..)?;
+    let next = end.checked_add(
+        end_slice
             .iter()
-            .position(|b| !b.is_ascii_whitespace() && *b != b',')?;
-    let sep = &data[end..next];
+            .position(|b| !b.is_ascii_whitespace() && *b != b',')?,
+    )?;
+    let sep = data.get(end..next)?;
     let mut columns: Vec<_> = values.iter().map(|&s| vec![s]).collect();
     let mut layout = Vec::new();
     let mut rows = 1usize;
-    while data[end..].starts_with(sep) && data.get(end + sep.len()) == Some(&b'{') {
-        let pos = end + sep.len();
-        let Some(len) = row(&data[pos..], &mut layout, &mut values) else {
+    while data.get(end..)?.starts_with(sep)
+        && end.checked_add(sep.len()).and_then(|i| data.get(i)) == Some(&b'{')
+    {
+        if rows >= MAX_ROWS || rows.checked_add(1)?.checked_mul(columns.len())? > MAX_CELLS {
+            break;
+        }
+        let pos = end.checked_add(sep.len())?;
+        let Some(len) = row(data.get(pos..)?, &mut layout, &mut values) else {
             break;
         };
         if layout != template {
@@ -275,7 +323,7 @@ pub fn transform(data: &[u8]) -> Option<Vec<u8>> {
             col.push(s);
         }
         rows += 1;
-        end = pos + len;
+        end = pos.checked_add(len)?;
     }
     if rows < 5 || end - start < data.len() / 2 {
         return None;
@@ -283,7 +331,7 @@ pub fn transform(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     out.extend((rows as u32).to_le_bytes());
     out.extend((start as u32).to_le_bytes());
-    out.extend_from_slice(&data[..start]);
+    out.extend_from_slice(data.get(..start)?);
     terminated(&mut out, sep);
     let mut parts = template.split(|&b| b == 0);
     out.extend_from_slice(parts.next()?);
@@ -292,7 +340,7 @@ pub fn transform(data: &[u8]) -> Option<Vec<u8>> {
         out.extend_from_slice(part);
     }
     out.extend([0, END]);
-    out.extend_from_slice(&data[end..]);
+    out.extend_from_slice(data.get(end..)?);
     (out.len() < data.len()).then_some(out)
 }
 
@@ -343,13 +391,15 @@ fn read_varint(src: &mut &[u8]) -> Option<u64> {
 pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
     let rows = u32::from_le_bytes(take(&mut src, 4)?.try_into().ok()?) as usize;
     let start = u32::from_le_bytes(take(&mut src, 4)?.try_into().ok()?) as usize;
-    if !(5..=n / 2).contains(&rows) || start > n {
+    if !(5..=MAX_ROWS.min(n / 2)).contains(&rows) || start > n {
         return None;
     }
-    let mut out = take(&mut src, start)?.to_vec();
+    let mut out = Vec::with_capacity(n);
+    out.extend_from_slice(take(&mut src, start)?);
     let sep = string(&mut src)?;
     let mut budget = (n - start).checked_sub(sep.len().checked_mul(rows - 1)?)?;
     let mut records = vec![Vec::new(); rows];
+    let mut cells = 0usize;
     let mut append = |record: &mut Vec<u8>, bytes: &[u8]| -> Option<()> {
         budget = budget.checked_sub(bytes.len())?;
         record.extend_from_slice(bytes);
@@ -372,15 +422,26 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
                     }
                     out.extend(r);
                 }
+                if out.len() != n.saturating_sub(src.len()) {
+                    return None;
+                }
                 out.extend_from_slice(src);
                 return Some(out);
             }
             STRINGS => {
+                cells = cells.checked_add(rows)?;
+                if cells > MAX_CELLS {
+                    return None;
+                }
                 for r in &mut records {
                     append(r, string(&mut src)?)?;
                 }
             }
             FIXED => {
+                cells = cells.checked_add(rows)?;
+                if cells > MAX_CELLS {
+                    return None;
+                }
                 let len = take(&mut src, 1)?[0] as usize;
                 if len == 0 {
                     return None;
@@ -390,6 +451,10 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
                 }
             }
             DICT => {
+                cells = cells.checked_add(rows)?;
+                if cells > MAX_CELLS {
+                    return None;
+                }
                 let mut dict = Vec::new();
                 for _ in 0..take(&mut src, 1)?[0] {
                     dict.push(string(&mut src)?);
@@ -399,6 +464,10 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
                 }
             }
             SERIES => {
+                cells = cells.checked_add(rows)?;
+                if cells > MAX_CELLS {
+                    return None;
+                }
                 let width = take(&mut src, 1)?[0] as usize;
                 if !(1..=18).contains(&width) {
                     return None;
@@ -412,22 +481,36 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
                     }
                     let mut value = num;
                     let mut pos = digits.len();
-                    while value != 0 || pos > digits.len() - width {
+                    while value != 0 {
                         pos -= 1;
                         digits[pos] = b'0' + (value % 10) as u8;
                         value /= 10;
+                    }
+                    while digits.len() - pos < width {
+                        pos -= 1;
+                        digits[pos] = b'0';
                     }
                     append(r, &digits[pos..])?;
                     num = num.checked_add(step)?;
                 }
             }
             DELTAS => {
+                cells = cells.checked_add(rows)?;
+                if cells > MAX_CELLS {
+                    return None;
+                }
                 let mut value = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
                 let mut digits = [0u8; 20];
                 append(&mut records[0], integer_bytes(value, &mut digits))?;
                 for row in records.iter_mut().skip(1) {
                     let zigzag = read_varint(&mut src)?;
-                    let delta = ((zigzag >> 1) as i64) ^ -((zigzag & 1) as i64);
+                    let magnitude = zigzag >> 1;
+                    let magnitude = i64::try_from(magnitude).ok()?;
+                    let delta = if zigzag & 1 == 0 {
+                        magnitude
+                    } else {
+                        !magnitude
+                    };
                     value = value.checked_add(delta)?;
                     append(row, integer_bytes(value, &mut digits))?;
                 }
@@ -436,4 +519,36 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{restore, transform};
+
+    #[test]
+    fn template_roundtrips_nested_escaped_and_numeric_columns() {
+        let mut input = br#"{"rows":["#.to_vec();
+        for i in 0..120i32 {
+            if i != 0 {
+                input.push(b',');
+            }
+            let jitter = (i * i * 37) % 1000 - 500;
+            input.extend_from_slice(
+                format!(
+                    r#"{{"id":"X{i:04}","nested":{{"count":{},"note":"comma, brace }} and quote \""}},"score":{},"tag":"{}"}}"#,
+                    110 - i,
+                    jitter,
+                    ["same", "other", "same"][i as usize % 3],
+                )
+                .as_bytes(),
+            );
+        }
+        input.extend_from_slice(b"]}");
+        let transformed = transform(&input).expect("repeated object template should be found");
+        assert!(transformed.len() < input.len());
+        assert_eq!(
+            restore(&transformed, input.len()).as_deref(),
+            Some(input.as_slice())
+        );
+    }
 }

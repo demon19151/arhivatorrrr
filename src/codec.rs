@@ -214,22 +214,16 @@ fn rice_restore(block: &[u8], size: usize) -> Option<Vec<u8>> {
 fn sparse_mask(data: &[u8], common: u8, count: usize) -> Option<Vec<u8>> {
     let mut mask = Vec::with_capacity(data.len());
     let mut values = Vec::with_capacity(count);
-    let mut runs = 0usize;
     for &b in data {
         if b != common {
-            runs += usize::from(mask.last() != Some(&1));
             values.push(b);
         }
         mask.push(u8::from(b != common));
     }
-    if runs <= 1 {
-        return None;
-    }
-    let tail = usize::from(mask.last() == Some(&1));
-    let mut positions = model::occupancy::<false>(&mut mask, &[], count, 0, 0)?;
-    let mut clustered_mask = mask.clone();
+    let positions = model::occupancy::<false>(&mut mask, &[], count)?;
     let mut out = vec![18, common, 0];
     out.extend((count as u32).to_le_bytes());
+    let mut encoded_values_len = None;
     if values.iter().all(|&v| v == values[0]) {
         out[2] |= 2;
         values.truncate(1);
@@ -243,19 +237,13 @@ fn sparse_mask(data: &[u8], common: u8, count: usize) -> Option<Vec<u8>> {
                 model::run_encode(&values, 1, count - 8).filter(|encoded| encoded.len() + 4 < count)
             {
                 out[2] |= 4;
-                out.extend((coded.len() as u32).to_le_bytes());
+                encoded_values_len = Some(coded.len() as u32);
                 values = coded;
             }
         }
     }
-    if runs > tail {
-        let clustered = model::occupancy::<false>(&mut clustered_mask, &[], count, runs, tail)?;
-        if clustered.len() + 4 < positions.len() {
-            positions = clustered;
-            out[2] |= 1;
-            out[2] |= (tail as u8) << 3;
-            out.extend((runs as u32).to_le_bytes());
-        }
+    if let Some(len) = encoded_values_len {
+        out.extend(len.to_le_bytes());
     }
     out.extend(positions);
     out.extend(values);
@@ -266,28 +254,13 @@ fn restore_mask(block: &[u8], n: usize) -> Option<Vec<u8>> {
     let common = *block.get(1)?;
     let flags = *block.get(2)?;
     let count = num(block.get(3..)?)?;
-    if flags & !15 != 0
-        || (flags & 6 == 6)
-        || (flags & 8 != 0 && flags & 1 == 0)
-        || count == 0
-        || count >= n.div_ceil(4)
-    {
+    if flags & !6 != 0 || (flags & 6 == 6) || count == 0 || count >= n.div_ceil(4) {
         return None;
     }
-    let mut rest = &block[7..];
-    let runs = if flags & 1 != 0 {
-        let runs = num(rest)?;
-        if runs <= usize::from(flags & 8 != 0) || runs > count {
-            return None;
-        }
-        rest = &rest[4..];
-        runs
-    } else {
-        0
-    };
+    let mut rest = block.get(7..)?;
     let len = if flags & 4 != 0 {
         let len = num(rest)?;
-        rest = &rest[4..];
+        rest = rest.get(4..)?;
         if len >= count {
             return None;
         }
@@ -297,19 +270,19 @@ fn restore_mask(block: &[u8], n: usize) -> Option<Vec<u8>> {
     } else {
         count
     };
-    let (positions, raw) = rest.split_at(rest.len().checked_sub(len)?);
+    if flags & 4 != 0 && len == 0 {
+        return None;
+    }
+    let (positions, raw) = rest.split_at_checked(rest.len().checked_sub(len)?)?;
     let mut out = vec![0; n];
-    model::occupancy::<true>(
-        &mut out,
-        positions,
-        count,
-        runs,
-        usize::from(flags & 8 != 0),
-    )?;
+    model::occupancy::<true>(&mut out, positions, count)?;
     let mut decoded;
     let values = if flags & 4 != 0 {
         decoded = vec![0; count];
         model::run::<true>(&mut decoded, raw, 1)?;
+        if raw.len() >= count {
+            return None;
+        }
         &decoded[..]
     } else {
         raw
@@ -319,9 +292,12 @@ fn restore_mask(block: &[u8], n: usize) -> Option<Vec<u8>> {
         if *b == 0 {
             *b = common;
         } else {
-            *b = *values.get(i)?;
-            i += usize::from(flags & 2 == 0);
+            *b = *values.get(if flags & 2 != 0 { 0 } else { i })?;
+            i += 1;
         }
+    }
+    if i != count || values.len() != if flags & 4 != 0 { count } else { len } {
+        return None;
     }
     Some(out)
 }
@@ -752,6 +728,31 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, sparse_mask};
+
+    #[test]
+    fn sparse_mask_restores_repeated_and_coded_exception_values() {
+        let data: Vec<u8> = (0..16_384)
+            .map(|i| if i % 29 == 0 { 7 } else { 0 })
+            .collect();
+        let block = sparse_mask(&data, 0, data.iter().filter(|&&b| b != 0).count()).unwrap();
+        assert_eq!(decode(&block, data.len()).as_deref(), Some(data.as_slice()));
+
+        let mut mixed = vec![0; 16_384];
+        for i in (0..mixed.len()).step_by(31) {
+            mixed[i] = (i % 251 + 1) as u8;
+        }
+        let block = sparse_mask(&mixed, 0, mixed.iter().filter(|&&b| b != 0).count()).unwrap();
+        assert_eq!(
+            decode(&block, mixed.len()).as_deref(),
+            Some(mixed.as_slice())
+        );
+    }
+}
+
 pub fn pack(data: &[u8]) -> Vec<u8> {
     if data.is_empty() {
         return vec![0xa0];

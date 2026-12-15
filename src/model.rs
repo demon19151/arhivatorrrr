@@ -60,60 +60,73 @@ impl Range<'_> {
     }
 }
 
-// Encode a mask given the number of set bits. For clustered exceptions the
-// two contexts count transitions from 0 and 1, with implicit zeros at both ends.
-pub fn occupancy<const READ: bool>(
-    mask: &mut [u8],
-    input: &[u8],
-    count: usize,
-    runs: usize,
-    tail: usize,
-) -> Option<Vec<u8>> {
+// Arithmetic-code the positions of a known number of exceptions.
+pub fn occupancy<const READ: bool>(mask: &mut [u8], input: &[u8], count: usize) -> Option<Vec<u8>> {
     let mut r = Range::new::<READ>(input)?;
-    let mut remaining = [mask.len(), 0];
-    let mut ones = [count, 0];
-    if runs != 0 {
-        if tail > 1 || runs < tail {
-            return None;
-        }
-        remaining = [
-            mask.len().checked_sub(count)?.checked_add(1 - tail)?,
-            count.checked_sub(1)?.checked_add(tail)?,
-        ];
-        ones = [runs, count.checked_sub(runs)?];
-    }
-    let mut prev = 0;
+    let mut remaining = mask.len();
+    let mut ones = count;
     let mut total = 0;
     for value in mask {
-        let n = remaining[prev];
-        let k = ones[prev];
-        if n == 0 || k > n {
+        if remaining == 0 || ones > remaining {
             return None;
         }
-        let bit = if k == 0 || k == n {
-            usize::from(k != 0)
+        let bit = if ones == 0 || ones == remaining {
+            usize::from(ones != 0)
         } else {
-            let p = (((k as u64) << 16) + n as u64 / 2) / n as u64;
+            let p = (((ones as u64) << 16) + remaining as u64 / 2) / remaining as u64;
             r.bit::<READ>(p.clamp(1, 65535) as u32, *value as usize)?
         };
         *value = bit as u8;
         total += bit;
-        remaining[prev] -= 1;
-        ones[prev] -= bit;
-        if runs != 0 {
-            prev = bit;
-        }
+        remaining -= 1;
+        ones -= bit;
     }
-    if total != count || ones != [0, 0] {
-        return None;
-    }
-    if runs != 0 && prev != tail {
-        return None;
-    }
-    if runs != 0 && prev != tail {
+    if total != count || ones != 0 {
         return None;
     }
     r.finish::<READ>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::occupancy;
+
+    #[test]
+    fn occupancy_roundtrips_sparse_masks_and_edge_runs() {
+        let len = 16_384;
+        let mut masks = Vec::new();
+        let mut head = vec![0; len];
+        head[..73].fill(1);
+        head[4_000..4_032].fill(1);
+        masks.push(head);
+        let mut tail = vec![0; len];
+        tail[200..280].fill(1);
+        tail[len - 91..].fill(1);
+        masks.push(tail);
+        let mut isolated = vec![0; len];
+        for i in (0..len).step_by(71) {
+            isolated[i] = 1;
+        }
+        masks.push(isolated);
+        let mut one_head = vec![0; len];
+        one_head[..96].fill(1);
+        masks.push(one_head);
+        let mut one_tail = vec![0; len];
+        one_tail[len - 96..].fill(1);
+        masks.push(one_tail);
+        let mut one_middle = vec![0; len];
+        one_middle[8_000..8_096].fill(1);
+        masks.push(one_middle);
+
+        for original in masks {
+            let count = original.iter().map(|&b| b as usize).sum::<usize>();
+            let mut encoded_input = original.clone();
+            let encoded = occupancy::<false>(&mut encoded_input, &[], count).unwrap();
+            let mut decoded = vec![0; len];
+            occupancy::<true>(&mut decoded, &encoded, count).unwrap();
+            assert_eq!(decoded, original);
+        }
+    }
 }
 
 // Two 8-bit counts per node. Discount old evidence when a run breaks.

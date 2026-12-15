@@ -42,7 +42,8 @@ def samples():
     yield 'text', Path('src/codec.rs').read_bytes()
     yield 'json', json.dumps([{'id':i,'value':'длинная строка для проверки повторений','key':i%50} for i in range(1000)],ensure_ascii=False).encode()
     rows = [{'id':f'X{i:04}', 'meta':{'count':110-i, 'label':'город, "А"\\Б'},
-             'value':['', 'текст', 'x,y'][i%3], 'negative':-700+i*13, 'flag':i%2==0} for i in range(100)]
+             'value':['', 'текст', 'x,y'][i%3], 'negative':-700+i*13,
+             'jitter':(i*i*37)%1000-500, 'flag':i%2==0} for i in range(100)]
     yield 'json-template', json.dumps({'rows':rows}, ensure_ascii=False, indent=2).replace('\n','\r\n').encode()
     yield 'repeat', b'abcde'*50000
     yield 'csv', rng.randbytes(16)+''.join(f'{i},Москва,{rng.randrange(5000)},2026-05-{i%28+1:02}\r\n' for i in range(12000)).encode()
