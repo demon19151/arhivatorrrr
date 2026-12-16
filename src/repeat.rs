@@ -11,29 +11,7 @@ pub fn encode(d: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn encode_short(d: &[u8]) -> Option<Vec<u8>> {
-    encode_min_sampled(d, 8)
-}
-
-fn encode_min_sampled(d: &[u8], min_len: usize) -> Option<Vec<u8>> {
-    if d.len() < 8192 {
-        return encode_min(d, min_len);
-    }
-    let mut seen = vec![0usize; 1 << 15];
-    let (mut i, mut hits) = (0usize, 0usize);
-    while i + 8 <= d.len() {
-        let key = u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
-        let slot = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (seen.len() - 1);
-        let previous = seen[slot];
-        if previous < i && previous + 8 <= d.len() && d[previous..previous + 8] == d[i..i + 8] {
-            hits += 1;
-            if hits >= d.len() / 4096 {
-                return encode_min(d, min_len);
-            }
-        }
-        seen[slot] = i;
-        i += 64;
-    }
-    None
+    encode_min(d, 8)
 }
 
 fn encode_min(d: &[u8], min_len: usize) -> Option<Vec<u8>> {

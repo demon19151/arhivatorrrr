@@ -196,24 +196,12 @@ pub fn run_encode(data: &[u8], stride: usize, limit: usize) -> Option<Vec<u8>> {
     predict::<false, 10, _>(&mut SourceData(data), &[], stride, limit)
 }
 
-pub fn xor_records_encode(data: &[u8], width: usize, limit: usize) -> Option<Vec<u8>> {
-    if width == 0 || !data.len().is_multiple_of(width) {
-        return None;
-    }
-    let mut transformed = XorSourceData(data, width);
-    predict::<false, 10, _>(&mut transformed, &[], 1, limit)
-}
-
 pub fn text_encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     predict::<false, 14, _>(&mut SourceData(data), &[], 1, limit)
 }
 
 pub fn text_compact_encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     predict::<false, 12, _>(&mut SourceData(data), &[], 1, limit)
-}
-
-pub fn text_fast_encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
-    predict::<false, 10, _>(&mut SourceData(data), &[], 1, limit)
 }
 
 trait PredictionData {
@@ -250,26 +238,6 @@ impl PredictionData for SourceData<'_> {
     #[inline(always)]
     fn get(&self, index: usize) -> u8 {
         self.0[index]
-    }
-
-    #[inline(always)]
-    fn set(&mut self, _index: usize, _value: u8) {}
-}
-
-struct XorSourceData<'a>(&'a [u8], usize);
-impl PredictionData for XorSourceData<'_> {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    #[inline(always)]
-    fn get(&self, index: usize) -> u8 {
-        if index < self.1 {
-            self.0[index]
-        } else {
-            self.0[index] ^ self.0[index - self.1]
-        }
     }
 
     #[inline(always)]

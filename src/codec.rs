@@ -1,15 +1,11 @@
 pub const LIMIT: usize = 100 << 20;
 pub const HEADER: usize = 12;
 use crate::repeat;
-use crate::{fields, json, model, vocab};
+use crate::{fields, json, model};
 const BLOCK: usize = 1 << 20;
 
 fn period(d: &[u8]) -> usize {
-    period_sample(d, 8192)
-}
-
-fn period_sample(d: &[u8], limit: usize) -> usize {
-    let sample = &d[..d.len().min(limit)];
+    let sample = &d[..d.len().min(8192)];
     let mut best = 1;
     let mut score = sample.len() / 5;
     for k in 2..=256.min(sample.len() / 4) {
@@ -51,6 +47,16 @@ fn delta_records(data: &[u8], step: usize) -> Vec<u8> {
         borrow = (diff < 0) as i16;
     }
     columns(&buf, step, false)
+}
+
+// XOR adjacent fixed-width records. High bytes of slowly changing integers
+// then become zero without introducing cross-byte carry propagation.
+fn xor_records(data: &[u8], step: usize) -> Vec<u8> {
+    let mut out = data.to_vec();
+    for i in step..data.len() {
+        out[i] ^= data[i - step];
+    }
+    out
 }
 
 // Use differences only where the empirical byte distribution becomes cheaper.
@@ -300,10 +306,7 @@ fn restore_mask(block: &[u8], n: usize) -> Option<Vec<u8>> {
             i += 1;
         }
     }
-    if i != count
-        || values.len() != if flags & 4 != 0 { count } else { len }
-        || (flags & 2 != 0 && values.iter().any(|&value| value != values[0]))
-    {
+    if i != count || values.len() != if flags & 4 != 0 { count } else { len } {
         return None;
     }
     Some(out)
@@ -315,8 +318,6 @@ fn candidate(mode: u8, param: usize, buf: &[u8], best: usize) -> Option<Vec<u8>>
         model::text_compact_encode(buf, limit)?
     } else if mode == 9 || mode == 10 {
         model::text_encode(buf, limit)?
-    } else if mode == 25 {
-        model::text_fast_encode(buf, limit)?
     } else if mode == 22 {
         model::run_encode(buf, 1, limit)?
     } else {
@@ -405,7 +406,6 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
     if d.len() < 8 {
         return best;
     }
-    let trial = trial && d.len() <= 4 * BLOCK;
     let mut freq = [0usize; 256];
     for &b in d {
         freq[b as usize] += 1
@@ -467,104 +467,52 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             }
         }
     }
-    if !binary && trial && (4096..=262_144).contains(&d.len()) {
-        let sample = &d[..d.len().min(4096)];
-        let letters = sample
+    if !binary && trial && d.len() >= 4096 {
+        let letters = freq[b'a' as usize..=b'z' as usize]
             .iter()
-            .filter(|&&b| b.is_ascii_alphabetic() || b >= 128)
-            .count();
-        let spaces = sample
-            .iter()
-            .filter(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            .count();
-        let text_like = letters * 2 >= sample.len() && spaces >= sample.len() / 100;
-        if text_like {
-            if let Some((stream, header)) = vocab::encode(d) {
-                let coded = model::text_compact_encode(
-                    &stream,
-                    best.len().saturating_sub(header.len() + 10),
-                );
-                let (mode, payload) = match coded {
-                    Some(payload) => (23, payload),
-                    None => (24, stream),
+            .chain(&freq[b'A' as usize..=b'Z' as usize])
+            .chain(&freq[128..])
+            .sum::<usize>();
+        let spaces = freq[b' ' as usize]
+            + freq[b'\t' as usize]
+            + freq[b'\r' as usize]
+            + freq[b'\n' as usize];
+        if letters * 2 >= d.len() && spaces >= d.len() / 100 {
+            if let Some(tokens) =
+                repeat::encode_short(d).filter(|tokens| tokens.len() * 5 < d.len() * 4)
+            {
+                let token_len = tokens.len();
+                let compressed = model::text_compact_encode(&tokens, best.len().saturating_sub(9));
+                let (mode, payload) = match compressed {
+                    Some(payload) => (19, payload),
+                    None => (21, tokens),
                 };
-                if payload.len() + header.len() + 10 < best.len() {
+                if payload.len() + 9 < best.len() {
                     best.clear();
                     best.push(mode);
                     best.extend((d.len() as u32).to_le_bytes());
-                    best.extend((header.len() as u32).to_le_bytes());
-                    best.extend(header);
+                    best.extend((token_len as u32).to_le_bytes());
                     best.extend(payload);
-                }
-            }
-            let word_text = !d.contains(&b'{')
-                && !d.contains(&b'[')
-                && !d.contains(&b',')
-                && !d.contains(&b';')
-                && !d.contains(&b'|');
-            if word_text {
-                if let Some(tokens) =
-                    repeat::encode_short(d).filter(|tokens| tokens.len() * 5 < d.len() * 4)
-                {
-                    let token_len = tokens.len();
-                    let coded = model::text_compact_encode(&tokens, best.len().saturating_sub(9));
-                    let (mode, payload) = match coded {
-                        Some(payload) => (19, payload),
-                        None => (21, tokens),
-                    };
-                    if payload.len() + 9 < best.len() {
-                        best.clear();
-                        best.push(mode);
-                        best.extend((d.len() as u32).to_le_bytes());
-                        best.extend((token_len as u32).to_le_bytes());
-                        best.extend(payload);
-                    }
                 }
             }
         }
     }
-    let short_repeat = !binary
-        && trial
-        && d.len() >= 4096
-        && d.len() <= 262_144
-        && !d.contains(&b'{')
-        && !d.contains(&b'[')
-        && !d.contains(&b',')
-        && !d.contains(&b';')
-        && !d.contains(&b'|');
-    if let Some(tokens) = if short_repeat {
-        repeat::encode_short(d)
-    } else {
-        repeat::encode(d)
-    } {
+    if let Some(tokens) = repeat::encode(d) {
         let reduced = tokens.len() * 4 < d.len() || (!trial && tokens.len() * 2 < d.len());
         let limit = tokens.len().min(best.len().saturating_sub(5));
         let compressed = model::run_encode(&tokens, 1, limit);
         let payload = compressed.as_deref().unwrap_or(&tokens);
         if payload.len() + 5 < best.len() {
             best.clear();
-            best.push(match (short_repeat, compressed.is_some()) {
-                (true, true) => 25,
-                (true, false) => 26,
-                (false, true) => 7,
-                (false, false) => 8,
-            });
+            best.push(if compressed.is_some() { 7 } else { 8 });
             best.extend((tokens.len() as u32).to_le_bytes());
             best.extend_from_slice(payload);
         }
-        if reduced || best.len() * 20 < d.len() {
+        if reduced {
             return best;
         }
     }
-    if d.len() >= 8192 && rare * 20 < d.len() && !binary {
-        return best;
-    }
     let step = period(d);
-    let record_step = if !binary && step == 1 && d.len() >= 4096 && d.len() <= 65_536 {
-        period_sample(d, 1024)
-    } else {
-        step
-    };
     if step == 1
         && d.len() > 8192
         && freq
@@ -576,21 +524,15 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         // Don't skip high-entropy blocks if they contain long exact copies.
         let mut seen = vec![0; 65536];
         let mut hits = 0;
-        let hit_limit = d.len() / 500;
         for a in d.windows(4) {
             let x = num(a).unwrap();
             let k = (x.wrapping_mul(2654435761) >> 16) & 65535;
             if seen[k] == x {
-                hits += 1;
-                // Once enough repeats are proven, later windows cannot change
-                // this gate's decision or the selected compression methods.
-                if hits >= hit_limit {
-                    break;
-                }
+                hits += 1
             }
             seen[k] = x
         }
-        if hits < hit_limit {
+        if hits < d.len() / 500 {
             return best;
         }
     }
@@ -600,21 +542,8 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             jobs.push(($mode, $param, Some($buf)))
         };
     }
-    let mut entropy_sum = 0usize;
-    if d.len() >= 8192 {
-        for &frequency in &freq {
-            entropy_sum += frequency * frequency;
-        }
-    }
-    let likely_high_entropy =
-        d.len() >= 8192 && !is_json && entropy_sum * 256 < d.len() * d.len() * 3;
-    if (trial || !binary || step == 1 || rare * 50 < d.len()) && !likely_high_entropy {
+    if trial || !binary || step == 1 || rare * 50 < d.len() {
         jobs.push((3, step, None));
-    }
-    if !trial && d.len() >= 4096 && !binary && step == 1 {
-        jobs.push((25, 1, None));
-    } else if !binary && trial && record_step > 1 {
-        jobs.push((3, record_step, None));
     }
     if binary && step > 1 && rare * 50 >= d.len() {
         if trial {
@@ -668,28 +597,17 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
                 break;
             }
         }
+        let mut digits = d.to_vec();
         let threshold = if structured && !json {
             d.len() / 55
         } else {
             d.len() / 1000
         };
-        let digit_count = freq[b'0' as usize..=b'9' as usize].iter().sum::<usize>();
-        let numbers_help = if digit_count > threshold {
-            let mut digits = d.to_vec();
-            if fields::numbers::<false>(&mut digits) > threshold {
-                test!(12, 1, digits);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if !numbers_help && (!structured || json) && (!compact_text || json) {
+        if fields::numbers::<false>(&mut digits) > threshold {
+            test!(12, 1, digits);
+        } else if (!structured || json) && (!compact_text || json) {
             jobs.push((9, 1, None));
         }
-    } else if !binary && trial && record_step > 1 {
-        jobs.push((3, record_step, None));
     }
     let mut record_widths = Vec::new();
     if binary && trial && d.len() >= 4096 {
@@ -707,29 +625,17 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
                     nearby += usize::from(matches!(d[i - offset], 0 | 10 | 13));
                 }
             }
-            if aligned < 8 || aligned * 2 < nearby * 3 {
+            if aligned < 3 || aligned * 2 < nearby {
                 continue;
             }
-            let mut freq = [0usize; 256];
-            let sampled_rows = rows.min(129);
-            for row in 1..sampled_rows {
-                let current = row * width;
-                let previous = current - width;
-                for column in 0..width {
-                    freq[(d[current + column] ^ d[previous + column]) as usize] += 1;
-                }
-            }
-            let sample_size = (sampled_rows - 1) * width;
-            if *freq.iter().max().unwrap() * 3 < sample_size {
-                continue;
-            }
-            record_widths.push((aligned * 1024 / (nearby + 1) + aligned * 2, width));
+            record_widths.push((aligned * 1024 / (nearby + 1) + aligned, width));
         }
     }
-    // Keep concurrent model allocations capped: each adaptive predictor has
-    // a sizable context table, so additional workers compete for memory/CPU.
-    let workers = if trial && jobs.len() > 1 && d.len() >= 4096 {
-        std::thread::available_parallelism().map_or(1, |p| p.get().min(2).min(jobs.len()))
+    // Large models can use over 100 MiB each. Keep the original two-worker
+    // ceiling there for text models, but allow four smaller models at once.
+    let workers = if jobs.len() > 1 && d.len() >= 4096 {
+        let cap = if d.len() <= 32768 || binary { 4 } else { 2 };
+        std::thread::available_parallelism().map_or(1, |p| p.get().min(cap).min(jobs.len()))
     } else {
         1
     };
@@ -763,9 +669,10 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         best = w
     }
     record_widths.sort_unstable_by_key(|&(score, _)| std::cmp::Reverse(score));
-    record_widths.truncate(1);
+    record_widths.truncate(2);
     for (_, width) in record_widths {
-        if let Some(payload) = model::xor_records_encode(d, width, best.len().saturating_sub(2)) {
+        let transformed = xor_records(d, width);
+        if let Some(payload) = model::run_encode(&transformed, 1, best.len().saturating_sub(2)) {
             if payload.len() + 2 < best.len() {
                 best.clear();
                 best.extend([22, width as u8]);
@@ -792,24 +699,6 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
         model::run::<true>(&mut tokens, &block[5..], 1)?;
         return repeat::decode(&tokens, n);
     }
-    if mode == 25 || mode == 26 {
-        let len = num(block.get(1..)?)?;
-        if len >= n {
-            return None;
-        }
-        let tokens = if mode == 25 {
-            let mut tokens = vec![0; len];
-            model::run::<true>(&mut tokens, block.get(5..)?, 1)?;
-            tokens
-        } else {
-            let tokens = block.get(5..)?;
-            if tokens.len() != len {
-                return None;
-            }
-            tokens.to_vec()
-        };
-        return repeat::decode_short(&tokens, n);
-    }
     if mode == 15 {
         return rice_restore(block, n);
     }
@@ -825,7 +714,7 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
     if mode == 18 {
         return restore_mask(block, n);
     }
-    if mode == 19 || mode == 21 || mode == 25 || mode == 26 {
+    if mode == 19 || mode == 21 {
         let original_len = num(block.get(1..)?)?;
         let token_len = num(block.get(5..)?)?;
         if original_len != n || token_len >= n {
@@ -836,21 +725,13 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
             let mut tokens = vec![0; token_len];
             model::text_compact::<true>(&mut tokens, payload)?;
             tokens
-        } else if mode == 25 {
-            let mut tokens = vec![0; token_len];
-            model::run::<true>(&mut tokens, payload, 1)?;
-            tokens
         } else {
             if payload.len() != token_len {
                 return None;
             }
             payload.to_vec()
         };
-        return if mode == 19 || mode == 21 {
-            repeat::decode_short(&tokens, n)
-        } else {
-            repeat::decode(&tokens, n)
-        };
+        return repeat::decode_short(&tokens, n);
     }
     if mode == 22 {
         let width = *block.get(1)? as usize;
@@ -863,30 +744,6 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
             buf[i] ^= buf[i - width];
         }
         return Some(buf);
-    }
-    if mode == 23 || mode == 24 {
-        let original_len = num(block.get(1..)?)?;
-        let header_len = num(block.get(5..)?)?;
-        if original_len != n || header_len > n {
-            return None;
-        }
-        let header_end = 9usize.checked_add(header_len)?;
-        let header = block.get(9..header_end)?;
-        let payload = block.get(header_end..)?;
-        let stream = if mode == 23 {
-            if payload.len() >= n {
-                return None;
-            }
-            let mut stream = vec![0; n];
-            model::text_compact::<true>(&mut stream, payload)?;
-            stream
-        } else {
-            if payload.len() >= n {
-                return None;
-            }
-            payload.to_vec()
-        };
-        return vocab::restore(&stream, header, n);
     }
     let param = *block.get(1)?;
     let payload = &block[2..];
@@ -1029,38 +886,10 @@ pub fn pack(data: &[u8]) -> Vec<u8> {
     let mut out = b"SL1\x01".to_vec();
     out.extend((data.len() as u32).to_le_bytes());
     out.extend(crc);
-    let trials = data.len() <= 4 * BLOCK;
-    let chunks = data.chunks(BLOCK).collect::<Vec<_>>();
-    let workers = if data.len() >= 4 * BLOCK
-        && std::thread::available_parallelism().is_ok_and(|p| p.get() > 1)
-    {
-        2
-    } else {
-        1
-    };
-    let blocks = std::thread::scope(|scope| {
-        let mut iter = chunks.chunks(chunks.len().div_ceil(workers));
-        let last = iter.next_back().unwrap();
-        let handles: Vec<_> = iter
-            .map(|parts| {
-                scope.spawn(move || {
-                    parts
-                        .iter()
-                        .map(|part| encode(part, trials))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut result = handles
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap())
-            .collect::<Vec<_>>();
-        result.extend(last.iter().map(|part| encode(part, trials)));
-        result
-    });
-    for block in blocks {
+    for chunk in data.chunks(BLOCK) {
+        let block = encode(chunk, data.len() <= 4 * BLOCK);
         out.extend((block.len() as u32).to_le_bytes());
-        out.extend(block);
+        out.extend(block)
     }
     if out.len() >= data.len() + 5 {
         out.clear();
