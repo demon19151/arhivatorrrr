@@ -19,6 +19,8 @@ def samples():
     rng = random.Random(42)
     yield 'empty', b''
     yield 'one', b'\xff'
+    for byte in range(0xa0, 0xa4):
+        yield f'one-reserved-tag-{byte:02x}', bytes([byte])
     yield 'zeros', bytes(262144)
     yield 'sparse', rng.randbytes(16)+bytes(20000)+b'x'+bytes(80000)
     sparse16 = bytearray(16384)
@@ -64,7 +66,9 @@ archives=[]
 for name,data in samples():
     arc,ms=post('compress',data)
     assert len(arc)<=len(data)+5
-    if len(data)<2:
+    if len(data)==1 and data[0] not in range(0xa0, 0xa4):
+        assert len(arc)==1
+    elif len(data)<2:
         assert len(arc)==len(data)+1
     archives.append((name,len(data),hashlib.sha256(data).digest(),arc,ms))
 print('file input archive ratio encode_ms decode_ms')

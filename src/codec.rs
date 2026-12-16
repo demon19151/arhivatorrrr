@@ -865,7 +865,11 @@ pub fn pack(data: &[u8]) -> Vec<u8> {
         return vec![0xa0];
     }
     if let [b] = data {
-        return vec![0xa1, *b];
+        return if (0xa0..=0xa3).contains(b) {
+            vec![0xa1, *b]
+        } else {
+            vec![*b]
+        };
     }
     let crc = crc32fast::hash(data).to_le_bytes();
     if data.len() <= BLOCK {
@@ -901,6 +905,9 @@ pub fn pack(data: &[u8]) -> Vec<u8> {
 }
 pub fn unpack(data: &[u8]) -> Option<Vec<u8>> {
     match data {
+        [b] if !(0xa0..=0xa3).contains(b) => {
+            return Some(vec![*b]);
+        }
         [0xa0] => return Some(vec![]),
         [0xa1, b] => return Some(vec![*b]),
         [0xa2, rest @ ..] => {
