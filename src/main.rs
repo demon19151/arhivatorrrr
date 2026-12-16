@@ -7,6 +7,7 @@ mod fields;
 mod json;
 mod model;
 mod repeat;
+mod vocab;
 
 fn send(req: Request, status: u16, mime: &str, data: Vec<u8>) {
     let mut res = Response::from_data(data).with_status_code(status);
