@@ -67,9 +67,6 @@ fn number(s: &[u8]) -> Option<i64> {
     if !(1..=18).contains(&s.len()) || !s.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    if s.len() > 1 && s[0] == b'0' {
-        return None;
-    }
     s.iter().try_fold(0i64, |n, &b| {
         n.checked_mul(10)?.checked_add(i64::from(b - b'0'))
     })
@@ -110,25 +107,15 @@ fn varint(out: &mut Vec<u8>, mut value: u64) {
 }
 
 fn deltas(values: &[&[u8]]) -> Option<Vec<u8>> {
-    let mut numbers = values.iter().map(|&s| integer(s));
-    let mut previous = numbers.next()??;
+    let mut previous = integer(values[0])?;
     let mut out = Vec::with_capacity(values.len() * 2 + 9);
     out.push(DELTAS);
     out.extend(previous.to_le_bytes());
-    if values[0].len() > 1 && values[0][0] == b'0' {
-        return None;
-    }
     let sign = values[0].first() == Some(&b'-');
     let width = values[0].len();
-    for value in numbers {
-        let value = value?;
-        if (value < 0) != sign
-            || if sign {
-                value.unsigned_abs().to_string().len() + 1 != width
-            } else {
-                value.to_string().len() != width
-            }
-        {
+    for &s in &values[1..] {
+        let value = integer(s)?;
+        if (value < 0) != sign || s.len() != width {
             return None;
         }
         let delta = value.checked_sub(previous)?;
@@ -140,13 +127,14 @@ fn deltas(values: &[&[u8]]) -> Option<Vec<u8>> {
 }
 
 // A minimum width reproduces both fixed-width IDs and natural digit growth.
-fn progression(values: &[&[u8]]) -> Option<(usize, i64, i64)> {
+fn progression(values: &[&[u8]], padded: bool) -> Option<(usize, i64, i64)> {
     let first = number(values[0])?;
     let step = number(values[1])?.checked_sub(first)?;
     let width = values.iter().map(|s| s.len()).min()?;
+    let allowed_width = if padded { width } else { 1 };
     let mut expected = first;
     for &s in values {
-        if number(s)? != expected || (s.len() > width && s[0] == b'0') {
+        if number(s)? != expected || (s.len() > allowed_width && s[0] == b'0') {
             return None;
         }
         expected = expected.checked_add(step)?;
@@ -161,7 +149,7 @@ fn terminated(out: &mut Vec<u8>, value: &[u8]) {
 
 // Literal fragments surround each column. Strip common affixes without
 // splitting a decimal run, so e.g. user009@example.org ... user100@... works.
-fn column(out: &mut Vec<u8>, values: &mut [&[u8]]) {
+fn column(out: &mut Vec<u8>, values: &mut [&[u8]], padded: bool) {
     let first = values[0];
     let mut left = first.len();
     for value in &values[1..] {
@@ -203,7 +191,7 @@ fn column(out: &mut Vec<u8>, values: &mut [&[u8]]) {
     for v in values.iter_mut() {
         *v = &v[left..v.len() - right];
     }
-    if let Some((width, first, step)) = progression(values) {
+    if let Some((width, first, step)) = progression(values, padded) {
         out.extend([SERIES, width as u8]);
         out.extend(first.to_le_bytes());
         out.extend(step.to_le_bytes());
@@ -260,7 +248,51 @@ fn strings(out: &mut Vec<u8>, values: &[&[u8]]) {
     }
 }
 
+// The existing template decoder is byte-oriented: it also works on CSV
+// columns, including quotes and the original separators as literal bytes.
+pub fn table(data: &[u8], sep: u8) -> Option<Vec<u8>> {
+    let start = data.iter().position(|&b| b == b'\n')? + 1;
+    let end = data.iter().rposition(|&b| b == b'\n')? + 1;
+    let body = &data[start..end];
+    if body.contains(&0) {
+        return None;
+    }
+    let (ranges, rows, cols) = crate::fields::csv_fields(body, sep)?;
+    if !(2..=128).contains(&cols) || !(8..=MAX_ROWS).contains(&rows) || ranges.len() > MAX_CELLS {
+        return None;
+    }
+    let eol = if body.ends_with(b"\r\n") {
+        &b"\r\n"[..]
+    } else {
+        &b"\n"[..]
+    };
+    let mut out = Vec::new();
+    out.extend((rows as u32).to_le_bytes());
+    out.extend((start as u32).to_le_bytes());
+    out.extend_from_slice(&data[..start]);
+    terminated(&mut out, eol);
+    let mut values = Vec::with_capacity(rows);
+    for col in 0..cols {
+        if col != 0 {
+            out.push(sep);
+        }
+        values.clear();
+        for &(left, right) in ranges[col..].iter().step_by(cols) {
+            values.push(&body[left..right]);
+        }
+        column(&mut out, &mut values, true);
+    }
+    out.extend([0, END]);
+    out.extend_from_slice(&data[end - eol.len()..]);
+    // Mixed line endings or a partial multiline field must fall back intact.
+    (out.len() < data.len() && restore(&out, data.len()).as_deref() == Some(data)).then_some(out)
+}
+
 pub fn transform(data: &[u8]) -> Option<Vec<u8>> {
+    transform_with_padding(data, false)
+}
+
+pub fn transform_with_padding(data: &[u8], padded: bool) -> Option<Vec<u8>> {
     let start = data
         .iter()
         .position(|&b| b == b'[')
@@ -336,7 +368,7 @@ pub fn transform(data: &[u8]) -> Option<Vec<u8>> {
     let mut parts = template.split(|&b| b == 0);
     out.extend_from_slice(parts.next()?);
     for (mut values, part) in columns.into_iter().zip(parts) {
-        column(&mut out, &mut values);
+        column(&mut out, &mut values, padded);
         out.extend_from_slice(part);
     }
     out.extend([0, END]);
@@ -524,6 +556,30 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{restore, transform};
+
+    #[test]
+    fn table_keeps_quotes_padded_ids_and_partial_rows() {
+        let mut data = b"\0header;note\r\n".to_vec();
+        for i in 90..120 {
+            data.extend(format!("ID{i:03};\"a;\"\"b\"\"\nend\"\r\n").bytes());
+        }
+        data.extend(b"ID120;partial");
+        let t = super::table(&data, b';').unwrap();
+        assert_eq!(restore(&t, data.len()).as_deref(), Some(data.as_slice()));
+        data.extend(b"\n");
+        assert!(super::table(&data, b';').is_none());
+    }
+
+    #[test]
+    fn zero_padded_json_progression_is_reversible() {
+        let rows: Vec<_> = (0..100)
+            .map(|i| format!(r#"{{"id":"item{i:04}"}}"#))
+            .collect();
+        let input = format!("[{}]", rows.join(","));
+        let t = super::transform_with_padding(input.as_bytes(), true).unwrap();
+        assert!(t.len() < transform(input.as_bytes()).unwrap().len());
+        assert_eq!(restore(&t, input.len()).as_deref(), Some(input.as_bytes()));
+    }
 
     #[test]
     fn template_roundtrips_nested_escaped_and_numeric_columns() {

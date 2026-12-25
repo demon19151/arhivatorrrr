@@ -1,5 +1,5 @@
 // Binary arithmetic coding. The decoder repeats exactly the encoder's predictions.
-struct Range<'a> {
+pub(crate) struct Range<'a> {
     lo: u32,
     hi: u32,
     code: u32,
@@ -7,7 +7,7 @@ struct Range<'a> {
     output: Vec<u8>,
 }
 impl Range<'_> {
-    fn new<const READ: bool>(input: &[u8]) -> Option<Range<'_>> {
+    pub(crate) fn new<const READ: bool>(input: &[u8]) -> Option<Range<'_>> {
         let mut r = Range {
             lo: 0,
             hi: u32::MAX,
@@ -22,7 +22,7 @@ impl Range<'_> {
         Some(r)
     }
 
-    fn finish<const READ: bool>(mut self) -> Option<Vec<u8>> {
+    pub(crate) fn finish<const READ: bool>(mut self) -> Option<Vec<u8>> {
         if READ {
             if !self.input.is_empty() || self.code != self.lo {
                 return None;
@@ -34,7 +34,7 @@ impl Range<'_> {
     }
 
     #[inline(always)]
-    fn bit<const READ: bool>(&mut self, p: u32, actual: usize) -> Option<usize> {
+    pub(crate) fn bit<const READ: bool>(&mut self, p: u32, actual: usize) -> Option<usize> {
         let mid = self.lo + (((self.hi - self.lo) as u64 * p as u64) >> 16) as u32;
         let bit = if READ {
             (self.code <= mid) as usize
@@ -85,48 +85,6 @@ pub fn occupancy<const READ: bool>(mask: &mut [u8], input: &[u8], count: usize) 
         return None;
     }
     r.finish::<READ>()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::occupancy;
-
-    #[test]
-    fn occupancy_roundtrips_sparse_masks_and_edge_runs() {
-        let len = 16_384;
-        let mut masks = Vec::new();
-        let mut head = vec![0; len];
-        head[..73].fill(1);
-        head[4_000..4_032].fill(1);
-        masks.push(head);
-        let mut tail = vec![0; len];
-        tail[200..280].fill(1);
-        tail[len - 91..].fill(1);
-        masks.push(tail);
-        let mut isolated = vec![0; len];
-        for i in (0..len).step_by(71) {
-            isolated[i] = 1;
-        }
-        masks.push(isolated);
-        let mut one_head = vec![0; len];
-        one_head[..96].fill(1);
-        masks.push(one_head);
-        let mut one_tail = vec![0; len];
-        one_tail[len - 96..].fill(1);
-        masks.push(one_tail);
-        let mut one_middle = vec![0; len];
-        one_middle[8_000..8_096].fill(1);
-        masks.push(one_middle);
-
-        for original in masks {
-            let count = original.iter().map(|&b| b as usize).sum::<usize>();
-            let mut encoded_input = original.clone();
-            let encoded = occupancy::<false>(&mut encoded_input, &[], count).unwrap();
-            let mut decoded = vec![0; len];
-            occupancy::<true>(&mut decoded, &encoded, count).unwrap();
-            assert_eq!(decoded, original);
-        }
-    }
 }
 
 // Two 8-bit counts per node. Discount old evidence when a run breaks.
@@ -250,14 +208,46 @@ fn predict<const READ: bool, const N: usize, D: PredictionData>(
     stride: usize,
     limit: usize,
 ) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the runtime check covers the only extra CPU feature used.
+        return unsafe { predict_avx2::<READ, N, D>(data, input, stride, limit) };
+    }
+    predict_inner::<READ, N, D>(data, input, stride, limit)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn predict_avx2<const READ: bool, const N: usize, D: PredictionData>(
+    data: &mut D,
+    input: &[u8],
+    stride: usize,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    predict_inner::<READ, N, D>(data, input, stride, limit)
+}
+
+#[inline(always)]
+fn predict_inner<const READ: bool, const N: usize, D: PredictionData>(
+    data: &mut D,
+    input: &[u8],
+    stride: usize,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    if !READ && limit <= 4 {
+        return None;
+    }
     let rich = N == 14;
     let mut r = Range::new::<READ>(input)?;
     let t = tables();
     let size = data.len().next_power_of_two().clamp(4096, 1 << 17);
     let mut nodes = vec![[0u16; 16]; size * 2 * (N - 1)];
     let mut older_word = 0u64;
-    let mut matches = vec![0usize; size * 8];
-    let mut weights = [[70i32; N]; 1024];
+    // Blocks are bounded to 1 MiB plus transform metadata.
+    let mut matches = vec![0u32; size * 8];
+    // Disjoint banks and zero padding let LLVM vectorize the mixer. Each
+    // prediction still uses the same four weights per input as older archives.
+    let [mut by_last, mut by_prefix, mut by_class, mut by_match] = [[[70i32; 16]; 256]; 4];
     let (mut history, mut types, mut word, mut prev_word) = (0u64, 0u64, 0u64, 0u64);
     let (mut pos, mut length) = (0usize, 0usize);
     for i in 0..data.len() {
@@ -268,12 +258,12 @@ fn predict<const READ: bool, const N: usize, D: PredictionData>(
         let last = (history & 255) as usize;
         let key = (hash(history & 0xffffffffff) >> 16) & (matches.len() - 1);
         if length == 0 {
-            pos = matches[key];
+            pos = matches[key] as usize;
             if pos > 0 {
                 length = 1
             }
         }
-        matches[key] = i;
+        matches[key] = i as u32;
         let predicted = data.get(pos) as usize;
         let above = if i >= stride {
             data.get(i - stride) as u64
@@ -299,7 +289,13 @@ fn predict<const READ: bool, const N: usize, D: PredictionData>(
             (types & 0xfff) ^ (history & 0xffff00),
             older_word.wrapping_mul(101) ^ prev_word.wrapping_mul(997) ^ word,
         ];
-        let pair = class(last as u8) * 16 + class((history >> 8) as u8);
+        let pair = (((types & 15) << 4) | ((types >> 4) & 15)) as usize;
+        // Before the first two bytes, the absent history is byte zero (class 4).
+        let pair = if i < 2 {
+            class(last as u8) * 16 + class(0)
+        } else {
+            pair
+        };
         let actual = data.get(i) as usize;
         let mut prefix = 1usize;
         let mut index = [0; N];
@@ -322,7 +318,7 @@ fn predict<const READ: bool, const N: usize, D: PredictionData>(
             }
             let depth = 1 << (3 - shift % 4);
             let node = (prefix & (depth - 1)) | depth;
-            let mut x = [0; N];
+            let mut x = [0; 16];
             for j in 0..N - 1 {
                 x[j] = t.stretch[nodes[index[j]][node] as usize]
             }
@@ -336,25 +332,24 @@ fn predict<const READ: bool, const N: usize, D: PredictionData>(
                 } else {
                     0
                 };
-            let groups = [last, 256 + prefix, 512 + pair, 768 + group];
-            let mut dot = 0;
-            for k in groups {
-                for j in 0..N {
-                    dot += weights[k][j] * x[j];
-                }
-            }
+            let a = &mut by_last[last];
+            let b = &mut by_prefix[prefix];
+            let c = &mut by_class[pair];
+            let d = &mut by_match[group];
+            let dot: i32 = (0..16).map(|j| (a[j] + b[j] + c[j] + d[j]) * x[j]).sum();
             let p = t.squash[((dot >> 12) + 1536).clamp(0, 3072) as usize];
             let bit = r.bit::<READ>(p, (actual >> shift) & 1)?;
             let err = (bit as i32 * 65536 - p as i32) >> if rich { 6 } else { 4 };
-            for j in 0..N {
+            for j in 0..16 {
                 let delta = (err * x[j] + 32768) >> 16;
-                for k in groups {
-                    weights[k][j] = (weights[k][j] + delta).clamp(-16384, 16384);
-                }
-                if j < N - 1 {
-                    let state = &mut nodes[index[j]][node];
-                    *state = t.next[*state as usize][bit];
-                }
+                a[j] = (a[j] + delta).clamp(-16384, 16384);
+                b[j] = (b[j] + delta).clamp(-16384, 16384);
+                c[j] = (c[j] + delta).clamp(-16384, 16384);
+                d[j] = (d[j] + delta).clamp(-16384, 16384);
+            }
+            for &idx in &index[..N - 1] {
+                let state = &mut nodes[idx][node];
+                *state = t.next[*state as usize][bit];
             }
             prefix = prefix * 2 + bit;
             matched &= predicted >> shift & 1 == bit;
@@ -370,7 +365,9 @@ fn predict<const READ: bool, const N: usize, D: PredictionData>(
         history = history << 8 | c as u64;
         types = types << 4 | class(c) as u64;
         if c.is_ascii_alphanumeric() || c >= 128 {
-            word = word.wrapping_mul(263) + c.to_ascii_lowercase() as u64
+            word = word
+                .wrapping_mul(263)
+                .wrapping_add(c.to_ascii_lowercase() as u64)
         } else if word != 0 {
             older_word = prev_word;
             prev_word = word;
@@ -379,4 +376,58 @@ fn predict<const READ: bool, const N: usize, D: PredictionData>(
     }
     r.finish::<READ>()
         .filter(|bytes| READ || bytes.len() < limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::occupancy;
+
+    #[test]
+    fn dispatched_mixer_matches_portable_stream() {
+        let bytes = b"Abracadabra, test, 1463.\r\n\x00\xff".repeat(120);
+        let mut src = super::SourceData(&bytes);
+        let reference = super::predict_inner::<false, 12, _>(&mut src, &[], 1, usize::MAX).unwrap();
+        let coded = super::text_compact_encode(&bytes, usize::MAX).unwrap();
+        assert_eq!(coded, reference);
+        let mut decoded = vec![0; bytes.len()];
+        super::text_compact::<true>(&mut decoded, &reference).unwrap();
+        assert!(decoded == bytes);
+    }
+
+    #[test]
+    fn occupancy_roundtrips_sparse_masks_and_edge_runs() {
+        let len = 16_384;
+        let mut masks = Vec::new();
+        let mut head = vec![0; len];
+        head[..73].fill(1);
+        head[4_000..4_032].fill(1);
+        masks.push(head);
+        let mut tail = vec![0; len];
+        tail[200..280].fill(1);
+        tail[len - 91..].fill(1);
+        masks.push(tail);
+        let mut isolated = vec![0; len];
+        for i in (0..len).step_by(71) {
+            isolated[i] = 1;
+        }
+        masks.push(isolated);
+        let mut one_head = vec![0; len];
+        one_head[..96].fill(1);
+        masks.push(one_head);
+        let mut one_tail = vec![0; len];
+        one_tail[len - 96..].fill(1);
+        masks.push(one_tail);
+        let mut one_middle = vec![0; len];
+        one_middle[8_000..8_096].fill(1);
+        masks.push(one_middle);
+
+        for original in masks {
+            let count = original.iter().map(|&b| b as usize).sum::<usize>();
+            let mut encoded_input = original.clone();
+            let encoded = occupancy::<false>(&mut encoded_input, &[], count).unwrap();
+            let mut decoded = vec![0; len];
+            occupancy::<true>(&mut decoded, &encoded, count).unwrap();
+            assert_eq!(decoded, original);
+        }
+    }
 }

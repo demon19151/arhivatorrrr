@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 // Transpose records without parsing or reformatting their values. Preserve the
 // first and last partial records (including any binary prefix) verbatim.
 fn boundaries(data: &[u8], sep: u8, json: bool) -> impl Iterator<Item = usize> + '_ {
@@ -165,6 +167,178 @@ pub fn restore(d: &[u8], param: u8) -> Option<Vec<u8>> {
     out.extend(rest);
     Some(out)
 }
+
+// Replace repeated complete CSV fields with byte values absent from the
+// source. Delimiters, quotes, line endings, and every non-replaced field stay
+// in the stream exactly as they appeared in the input.
+pub fn dictionary_encode(data: &[u8], sep: u8) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (ranges, rows, cols) = csv_fields(data, sep)?;
+    if rows < 8 || !(2..=128).contains(&cols) {
+        return None;
+    }
+
+    let mut used = [false; 256];
+    for &byte in data {
+        used[byte as usize] = true;
+    }
+    let tokens: Vec<u8> = (1..=255)
+        .filter(|&byte| {
+            !used[byte as usize] && byte != sep && !matches!(byte, b'"' | b'\r' | b'\n')
+        })
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut counts: HashMap<&[u8], u32> = HashMap::new();
+    for &(start, end) in &ranges {
+        let value = &data[start..end];
+        if !value.is_empty() && value.len() <= u16::MAX as usize {
+            *counts.entry(value).or_default() += 1;
+        }
+    }
+    let mut candidates: Vec<(&[u8], u32)> = counts
+        .into_iter()
+        .filter(|(value, count)| {
+            value.len() >= 2
+                && *count >= 2
+                && (*count as usize) * (value.len() - 1) > value.len() + 3
+        })
+        .collect();
+    // HashMap iteration order is randomized. Resolve ties by field bytes so
+    // the same input always receives the same dictionary and archive size.
+    let saving =
+        |(value, count): &(&[u8], u32)| *count as usize * (value.len() - 1) - value.len() - 3;
+    candidates.sort_unstable_by(|a, b| saving(b).cmp(&saving(a)).then_with(|| a.0.cmp(b.0)));
+    candidates.truncate(tokens.len().min(255));
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut dictionary: HashMap<&[u8], u8> = HashMap::new();
+    let mut header = Vec::new();
+    header.push(candidates.len() as u8);
+    for ((value, _), &token) in candidates.iter().zip(&tokens) {
+        dictionary.insert(*value, token);
+        header.push(token);
+        header.extend((value.len() as u16).to_le_bytes());
+        header.extend_from_slice(value);
+    }
+
+    let mut stream = Vec::with_capacity(data.len());
+    let mut previous = 0;
+    for &(start, end) in &ranges {
+        stream.extend_from_slice(&data[previous..start]);
+        if let Some(&token) = dictionary.get(&data[start..end]) {
+            stream.push(token);
+        } else {
+            stream.extend_from_slice(&data[start..end]);
+        }
+        previous = end;
+    }
+    stream.extend_from_slice(&data[previous..]);
+    (stream.len() + header.len() + 13 < data.len()).then_some((stream, header))
+}
+
+pub fn dictionary_restore(stream: &[u8], mut header: &[u8], size: usize) -> Option<Vec<u8>> {
+    let count = *header.first()? as usize;
+    header = header.get(1..)?;
+    if count == 0 || count > 255 || header.len() > size {
+        return None;
+    }
+
+    let mut dictionary = vec![None; 256];
+    let mut ids = [false; 256];
+    for _ in 0..count {
+        let token = *header.first()?;
+        let length = u16::from_le_bytes(header.get(1..3)?.try_into().ok()?) as usize;
+        header = header.get(3..)?;
+        if token == 0 || ids[token as usize] || length < 2 {
+            return None;
+        }
+        ids[token as usize] = true;
+        dictionary[token as usize] = Some(header.get(..length)?.to_vec());
+        header = header.get(length..)?;
+    }
+    if !header.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(size);
+    for &byte in stream {
+        if let Some(value) = &dictionary[byte as usize] {
+            if out.len().checked_add(value.len())? > size {
+                return None;
+            }
+            out.extend_from_slice(value);
+        } else {
+            out.push(byte);
+        }
+    }
+    (out.len() == size).then_some(out)
+}
+
+type CsvFieldRanges = (Vec<(usize, usize)>, usize, usize);
+
+pub(crate) fn csv_fields(data: &[u8], sep: u8) -> Option<CsvFieldRanges> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    let (mut field_start, mut field_count, mut rows) = (0usize, 0usize, 0usize);
+    let mut columns = None;
+    let mut quoted = false;
+    let mut i = 0usize;
+    while i < data.len() {
+        match data[i] {
+            b'"' => {
+                if quoted && data.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                } else {
+                    quoted = !quoted;
+                    i += 1;
+                }
+            }
+            byte if byte == sep && !quoted => {
+                ranges.push((field_start, i));
+                field_count += 1;
+                i += 1;
+                field_start = i;
+            }
+            b'\n' if !quoted => {
+                let end = if i > field_start && data[i - 1] == b'\r' {
+                    i - 1
+                } else {
+                    i
+                };
+                ranges.push((field_start, end));
+                field_count += 1;
+                columns = match columns {
+                    Some(expected) if expected != field_count => return None,
+                    _ => Some(field_count),
+                };
+                rows += 1;
+                field_count = 0;
+                i += 1;
+                field_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if field_start < data.len() || field_count > 0 {
+        ranges.push((field_start, data.len()));
+        field_count += 1;
+        columns = match columns {
+            Some(expected) if expected != field_count => return None,
+            _ => Some(field_count),
+        };
+        rows += 1;
+    }
+    Some((ranges, rows, columns?))
+}
 // Predict a decimal run from the last number following the same punctuation
 // or field name. Modular arithmetic keeps leading zeros and run lengths intact.
 pub fn numbers<const RESTORE: bool>(data: &mut [u8]) -> usize {
@@ -204,4 +378,20 @@ pub fn numbers<const RESTORE: bool>(data: &mut [u8]) -> usize {
         history = history << 8 | b'#' as u64;
     }
     hits
+}
+
+#[cfg(test)]
+mod dictionary_tests {
+    use super::{dictionary_encode, dictionary_restore};
+
+    #[test]
+    fn csv_dictionary_preserves_quotes_and_line_endings() {
+        let data = b"id,country,note\r\n1,Canada,\"same, note\"\r\n2,Canada,\"same, note\"\r\n3,Canada,\"same, note\"\r\n4,Canada,\"same, note\"\r\n5,Canada,\"same, note\"\r\n6,Canada,\"same, note\"\r\n7,Canada,\"same, note\"\r\n8,Canada,\"same, note\"\r\n";
+        let (stream, header) = dictionary_encode(data, b',').unwrap();
+        assert!(stream.len() < data.len());
+        assert_eq!(
+            dictionary_restore(&stream, &header, data.len()).as_deref(),
+            Some(data.as_slice())
+        );
+    }
 }

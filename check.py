@@ -44,6 +44,8 @@ def samples():
     yield 'text', Path('src/codec.rs').read_bytes()
     yield 'english-repeated-phrases', (b'The compression method predicts patterns in English text. '
           b'The compression method predicts patterns in English text.\r\n' * 1200)
+    yield 'csv-repeated-values', ('id,country,status,note\r\n' + ''.join(
+          f'{i},United States,Qualified,"same, repeated note"\r\n' for i in range(256))).encode()
     yield 'binary-record-xor', b''.join(struct.pack('<IIII', i, i*20, i%997, i%7) for i in range(12000))
     yield 'json', json.dumps([{'id':i,'value':'длинная строка для проверки повторений','key':i%50} for i in range(1000)],ensure_ascii=False).encode()
     rows = [{'id':f'X{i:04}', 'meta':{'count':110-i, 'label':'город, "А"\\Б'},

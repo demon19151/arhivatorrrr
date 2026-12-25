@@ -1,8 +1,15 @@
 pub const LIMIT: usize = 100 << 20;
 pub const HEADER: usize = 12;
 use crate::repeat;
-use crate::{fields, json, model};
+use crate::{fields, json, model, png, records, vocab, words};
+use std::sync::atomic::{AtomicUsize, Ordering};
 const BLOCK: usize = 1 << 20;
+const RECORDS: u8 = 39;
+const PNG: u8 = 40;
+const WORDS: u8 = 41;
+const ZERO_MASK: u8 = 42;
+const CSV_RAW_DICT: u8 = 37;
+const CSV_CODED_DICT: u8 = 38;
 
 fn period(d: &[u8]) -> usize {
     let sample = &d[..d.len().min(8192)];
@@ -231,11 +238,12 @@ fn sparse_mask(data: &[u8], common: u8, count: usize) -> Option<Vec<u8>> {
         mask.push(u8::from(b != common));
     }
     let positions = model::occupancy::<false>(&mut mask, &[], count)?;
-    let mut out = vec![18, common, 0];
-    out.extend((count as u32).to_le_bytes());
+    // A zero background and a 16-bit exception count cover most sparse DATs.
+    // Keep mode 18 for all other masks and for reading previous archives.
+    let mut flags = 0;
     let mut encoded_values_len = None;
     if values.iter().all(|&v| v == values[0]) {
-        out[2] |= 2;
+        flags = 2;
         values.truncate(1);
     } else if count >= 64 {
         let mut seen = [false; 256];
@@ -246,11 +254,20 @@ fn sparse_mask(data: &[u8], common: u8, count: usize) -> Option<Vec<u8>> {
             if let Some(coded) =
                 model::run_encode(&values, 1, count - 8).filter(|encoded| encoded.len() + 4 < count)
             {
-                out[2] |= 4;
+                flags = 4;
                 encoded_values_len = Some(coded.len() as u32);
                 values = coded;
             }
         }
+    }
+    let mut out = Vec::new();
+    if common == 0 && count <= u16::MAX as usize {
+        out.push(ZERO_MASK);
+        out.extend((count as u16).to_le_bytes());
+        out.push(flags);
+    } else {
+        out.extend([18, common, flags]);
+        out.extend((count as u32).to_le_bytes());
     }
     if let Some(len) = encoded_values_len {
         out.extend(len.to_le_bytes());
@@ -261,13 +278,24 @@ fn sparse_mask(data: &[u8], common: u8, count: usize) -> Option<Vec<u8>> {
 }
 
 fn restore_mask(block: &[u8], n: usize) -> Option<Vec<u8>> {
-    let common = *block.get(1)?;
-    let flags = *block.get(2)?;
-    let count = num(block.get(3..)?)?;
+    let (common, flags, count, mut rest) = if block[0] == ZERO_MASK {
+        (
+            0,
+            *block.get(3)?,
+            u16::from_le_bytes(block.get(1..3)?.try_into().ok()?) as usize,
+            block.get(4..)?,
+        )
+    } else {
+        (
+            *block.get(1)?,
+            *block.get(2)?,
+            num(block.get(3..)?)?,
+            block.get(7..)?,
+        )
+    };
     if flags & !6 != 0 || (flags & 6 == 6) || count == 0 || count >= n.div_ceil(4) {
         return None;
     }
-    let mut rest = block.get(7..)?;
     let len = if flags & 4 != 0 {
         let len = num(rest)?;
         rest = rest.get(4..)?;
@@ -312,14 +340,51 @@ fn restore_mask(block: &[u8], n: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn csv_dictionary(data: &[u8], sep: u8, best: usize) -> Option<Vec<u8>> {
+    let (stream, header) = fields::dictionary_encode(data, sep)?;
+    let transposed = fields::transpose(&stream, sep)?;
+    let coded = model::text_compact_encode(&header, header.len());
+    let mode = if coded.is_some() {
+        CSV_CODED_DICT
+    } else {
+        CSV_RAW_DICT
+    };
+    let header_bytes = coded.as_deref().unwrap_or(&header);
+    let limit = best.checked_sub(header_bytes.len() + 18)?;
+    let payload = model::run_encode(&transposed, 1, limit)?;
+    if fields::restore(&transposed, sep)? != stream {
+        return None;
+    }
+    let mut out = vec![mode, sep];
+    for len in [
+        data.len(),
+        header.len(),
+        header_bytes.len(),
+        transposed.len(),
+    ] {
+        out.extend((len as u32).to_le_bytes());
+    }
+    out.extend(header_bytes);
+    out.extend(payload);
+    Some(out)
+}
+
 fn candidate(mode: u8, param: usize, buf: &[u8], best: usize) -> Option<Vec<u8>> {
+    if mode == CSV_RAW_DICT {
+        return csv_dictionary(buf, param as u8, best);
+    }
+    if mode == 17 {
+        let payload = model::run_encode(buf, 1, best.checked_sub(5)?)?;
+        let mut out = vec![17];
+        out.extend((buf.len() as u32).to_le_bytes());
+        out.extend(payload);
+        return Some(out);
+    }
     let limit = best.checked_sub(2)?;
     let payload = if mode == 16 {
         model::text_compact_encode(buf, limit)?
     } else if mode == 9 || mode == 10 {
         model::text_encode(buf, limit)?
-    } else if mode == 22 {
-        model::run_encode(buf, 1, limit)?
     } else {
         model::run_encode(buf, if mode == 3 { param } else { 1 }, limit)?
     };
@@ -454,30 +519,86 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         return best;
     }
     let binary = freq[..9].iter().sum::<usize>() > d.len() / 100;
+    if let Some(payload) = png::encode(d).filter(|p| p.len() + 1 < best.len()) {
+        best.clear();
+        best.push(PNG);
+        best.extend(payload);
+    }
     let is_json = !binary && d.iter().take(128).any(|&b| b == b'{') && freq[b':' as usize] > 5;
     // Try the template before the repeat shortcut: repeated keys can obscure
     // a much shorter sequence of column values.
+    let mut jobs = Vec::new();
     if is_json {
-        if let Some(buf) = json::transform(d) {
-            if let Some(payload) = model::run_encode(&buf, 1, best.len().saturating_sub(5)) {
-                best.clear();
-                best.push(17);
-                best.extend((buf.len() as u32).to_le_bytes());
-                best.extend(payload);
+        let original = json::transform(d);
+        let alternate = d
+            .windows(2)
+            .any(|p| p[0] == b'0' && p[1].is_ascii_digit())
+            .then(|| json::transform_with_padding(d, true))
+            .flatten()
+            .filter(|other| Some(other) != original.as_ref());
+        for buf in original.into_iter().chain(alternate) {
+            if let Some(block) = candidate(17, 0, &buf, best.len()) {
+                best = block;
+            }
+        }
+    } else if !binary && trial && freq[b'\n' as usize] >= 9 {
+        for sep in *b",;\t|" {
+            if freq[sep as usize] >= 8 {
+                if let Some(buf) = json::table(d, sep) {
+                    jobs.push((17, 0, Some(buf)));
+                    break;
+                }
             }
         }
     }
+    let letters = freq[b'a' as usize..=b'z' as usize]
+        .iter()
+        .chain(&freq[b'A' as usize..=b'Z' as usize])
+        .chain(&freq[128..])
+        .sum::<usize>();
+    let line_breaks = freq[b'\n' as usize];
+    let spaces = freq[b' ' as usize] + freq[b'\t' as usize] + freq[b'\r' as usize] + line_breaks;
+    let compact_text = d.len() >= 4096 && letters * 2 >= d.len() && spaces >= d.len() / 100;
     if !binary && trial && d.len() >= 4096 {
-        let letters = freq[b'a' as usize..=b'z' as usize]
-            .iter()
-            .chain(&freq[b'A' as usize..=b'Z' as usize])
-            .chain(&freq[128..])
-            .sum::<usize>();
-        let spaces = freq[b' ' as usize]
-            + freq[b'\t' as usize]
-            + freq[b'\r' as usize]
-            + freq[b'\n' as usize];
-        if letters * 2 >= d.len() && spaces >= d.len() / 100 {
+        let text_like = letters * 2 >= d.len() && line_breaks >= d.len() / 1000;
+        if text_like && d.len() <= 262_144 {
+            if let Some(tokens) = vocab::encode(d) {
+                if let Some(repeated) = repeat::encode(&tokens) {
+                    let limit = best.len().saturating_sub(13).min(repeated.len());
+                    let compressed = model::run_encode(&repeated, 1, limit);
+                    let payload = compressed.as_deref().unwrap_or(&repeated);
+                    if payload.len() + 13 < best.len() {
+                        best.clear();
+                        best.push(if compressed.is_some() { 33 } else { 34 });
+                        best.extend((d.len() as u32).to_le_bytes());
+                        best.extend((tokens.len() as u32).to_le_bytes());
+                        best.extend((repeated.len() as u32).to_le_bytes());
+                        best.extend(payload);
+                    }
+                }
+                let limit = best.len().saturating_sub(9).min(tokens.len());
+                let compressed = model::text_compact_encode(&tokens, limit);
+                let payload = compressed.as_deref().unwrap_or(&tokens);
+                if payload.len() + 9 < best.len() {
+                    best.clear();
+                    best.push(if compressed.is_some() { 35 } else { 36 });
+                    best.extend((d.len() as u32).to_le_bytes());
+                    best.extend((tokens.len() as u32).to_le_bytes());
+                    best.extend(payload);
+                }
+            }
+        }
+
+        // CSV values repeat independently of the row number. Replacing whole
+        // fields keeps quoted commas and the original line endings intact.
+        if !is_json && line_breaks >= 8 {
+            for sep in *b",;\t|" {
+                if freq[sep as usize] >= 8 {
+                    jobs.push((CSV_RAW_DICT, sep as usize, None));
+                }
+            }
+        }
+        if compact_text {
             if let Some(tokens) =
                 repeat::encode_short(d).filter(|tokens| tokens.len() * 5 < d.len() * 4)
             {
@@ -509,7 +630,20 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             best.extend_from_slice(payload);
         }
         if reduced {
+            for (mode, param, buf) in jobs {
+                if let Some(block) = candidate(mode, param, buf.as_deref().unwrap_or(d), best.len())
+                {
+                    best = block;
+                }
+            }
             return best;
+        }
+    }
+    if !binary && !is_json && trial && compact_text && freq[b' ' as usize] >= d.len() / 40 {
+        if let Some(payload) = words::encode(d, best.len().saturating_sub(1)) {
+            best.clear();
+            best.push(WORDS);
+            best.extend(payload);
         }
     }
     let step = period(d);
@@ -528,7 +662,10 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             let x = num(a).unwrap();
             let k = (x.wrapping_mul(2654435761) >> 16) & 65535;
             if seen[k] == x {
-                hits += 1
+                hits += 1;
+                if hits >= d.len() / 500 {
+                    break;
+                }
             }
             seen[k] = x
         }
@@ -536,7 +673,6 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             return best;
         }
     }
-    let mut jobs = Vec::new();
     macro_rules! test {
         ($mode:expr, $param:expr, $buf:expr) => {
             jobs.push(($mode, $param, Some($buf)))
@@ -556,16 +692,6 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         }
         test!(5, step, columns(d, step, true));
     } else if !binary && trial {
-        let letters = freq[b'a' as usize..=b'z' as usize]
-            .iter()
-            .chain(&freq[b'A' as usize..=b'Z' as usize])
-            .chain(&freq[128..])
-            .sum::<usize>();
-        let spaces = freq[b' ' as usize]
-            + freq[b'\t' as usize]
-            + freq[b'\r' as usize]
-            + freq[b'\n' as usize];
-        let compact_text = d.len() >= 4096 && letters * 2 >= d.len() && spaces >= d.len() / 100;
         if compact_text {
             jobs.push((16, 1, None));
         }
@@ -597,14 +723,17 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
                 break;
             }
         }
-        let mut digits = d.to_vec();
         let threshold = if structured && !json {
             d.len() / 55
         } else {
             d.len() / 1000
         };
-        if fields::numbers::<false>(&mut digits) > threshold {
-            test!(12, 1, digits);
+        let digit_count = freq[b'0' as usize..=b'9' as usize].iter().sum::<usize>();
+        let digits = (digit_count > threshold)
+            .then(|| d.to_vec())
+            .and_then(|mut buf| (fields::numbers::<false>(&mut buf) > threshold).then_some(buf));
+        if let Some(buf) = digits {
+            test!(12, 1, buf);
         } else if (!structured || json) && (!compact_text || json) {
             jobs.push((9, 1, None));
         }
@@ -631,54 +760,72 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             record_widths.push((aligned * 1024 / (nearby + 1) + aligned, width));
         }
     }
-    // Large models can use over 100 MiB each. Keep the original two-worker
-    // ceiling there for text models, but allow four smaller models at once.
+    if binary && trial && rare * 4 >= d.len() && d.len() >= 1024 {
+        // Try the detected period first, then common aligned record widths.
+        for width in std::iter::once(step).chain(
+            [16, 8, 4, 12, 20, 24, 32, 40, 48, 64]
+                .into_iter()
+                .filter(|&w| w != step),
+        ) {
+            if let Some(payload) = records::encode(d, width, best.len().saturating_sub(2)) {
+                best.clear();
+                best.extend([RECORDS, width as u8]);
+                best.extend(payload);
+            }
+        }
+    }
+    record_widths.sort_unstable_by_key(|&(score, _)| std::cmp::Reverse(score));
+    for (_, width) in record_widths.into_iter().take(2) {
+        test!(22, width, xor_records(d, width));
+    }
+    // Keep at most four binary or three medium text models resident at once.
     let workers = if jobs.len() > 1 && d.len() >= 4096 {
-        let cap = if d.len() <= 32768 || binary { 4 } else { 2 };
+        let cap = if d.len() <= 32768 || binary {
+            4
+        } else if jobs.len() >= 3 && d.len() <= 512 * 1024 {
+            3
+        } else {
+            2
+        };
         std::thread::available_parallelism().map_or(1, |p| p.get().min(cap).min(jobs.len()))
     } else {
         1
     };
-    let choose = |jobs: &[(u8, usize, Option<Vec<u8>>)]| {
+    let bound = AtomicUsize::new(best.len());
+    let next = AtomicUsize::new(0);
+    let choose = || {
         let mut winner = None;
         let mut limit = best.len();
-        for &(m, p, ref b) in jobs {
-            if let Some(block) = candidate(m, p, b.as_deref().unwrap_or(d), limit) {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(m, p, ref b)) = jobs.get(i) else {
+                break;
+            };
+            // Allow ties with another worker to keep the original tie order.
+            let cap = limit.min(bound.load(Ordering::Relaxed).saturating_add(1));
+            if let Some(block) = candidate(m, p, b.as_deref().unwrap_or(d), cap) {
                 limit = block.len();
-                winner = Some(block);
+                bound.fetch_min(limit, Ordering::Relaxed);
+                winner = Some((i, block));
             }
         }
         winner
     };
     let winner = if workers > 1 {
         std::thread::scope(|s| {
-            let mut chunks = jobs.chunks(jobs.len().div_ceil(workers));
-            let last = chunks.next_back().unwrap();
-            let threads: Vec<_> = chunks.map(|chunk| s.spawn(move || choose(chunk))).collect();
-            let other = choose(last);
+            let threads: Vec<_> = (1..workers).map(|_| s.spawn(choose)).collect();
+            let other = choose();
             threads
                 .into_iter()
                 .filter_map(|thread| thread.join().unwrap())
                 .chain(other)
-                .min_by_key(Vec::len)
+                .min_by_key(|(i, block)| (block.len(), *i))
         })
     } else {
-        choose(&jobs)
+        choose()
     };
-    if let Some(w) = winner.filter(|w| w.len() < best.len()) {
+    if let Some((_, w)) = winner.filter(|(_, w)| w.len() < best.len()) {
         best = w
-    }
-    record_widths.sort_unstable_by_key(|&(score, _)| std::cmp::Reverse(score));
-    record_widths.truncate(2);
-    for (_, width) in record_widths {
-        let transformed = xor_records(d, width);
-        if let Some(payload) = model::run_encode(&transformed, 1, best.len().saturating_sub(2)) {
-            if payload.len() + 2 < best.len() {
-                best.clear();
-                best.extend([22, width as u8]);
-                best.extend(payload);
-            }
-        }
     }
     best
 }
@@ -711,8 +858,75 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
         model::run::<true>(&mut buf, &block[5..], 1)?;
         return json::restore(&buf, n);
     }
-    if mode == 18 {
+    if mode == 18 || mode == ZERO_MASK {
         return restore_mask(block, n);
+    }
+    if mode == 35 || mode == 36 {
+        let original_len = num(block.get(1..)?)?;
+        let token_len = num(block.get(5..)?)?;
+        if original_len != n || token_len >= n {
+            return None;
+        }
+        let payload = block.get(9..)?;
+        let tokens = if mode == 35 {
+            let mut tokens = vec![0; token_len];
+            model::text_compact::<true>(&mut tokens, payload)?;
+            tokens
+        } else {
+            if payload.len() != token_len {
+                return None;
+            }
+            payload.to_vec()
+        };
+        return vocab::restore(&tokens, n);
+    }
+    if mode == 33 || mode == 34 {
+        let original_len = num(block.get(1..)?)?;
+        let token_len = num(block.get(5..)?)?;
+        let repeat_len = num(block.get(9..)?)?;
+        if original_len != n || token_len >= n || repeat_len >= token_len {
+            return None;
+        }
+        let repeated = if mode == 33 {
+            let mut repeated = vec![0; repeat_len];
+            model::run::<true>(&mut repeated, block.get(13..)?, 1)?;
+            repeated
+        } else {
+            let repeated = block.get(13..)?;
+            if repeated.len() != repeat_len {
+                return None;
+            }
+            repeated.to_vec()
+        };
+        let tokens = repeat::decode(&repeated, token_len)?;
+        return vocab::restore(&tokens, n);
+    }
+    if mode == CSV_RAW_DICT || mode == CSV_CODED_DICT {
+        let sep = *block.get(1)?;
+        let original_len = num(block.get(2..)?)?;
+        let header_len = num(block.get(6..)?)?;
+        let header_payload_len = num(block.get(10..)?)?;
+        let transposed_len = num(block.get(14..)?)?;
+        if original_len != n || header_len > n || transposed_len >= n {
+            return None;
+        }
+        let header_end = 18usize.checked_add(header_payload_len)?;
+        let header_payload = block.get(18..header_end)?;
+        let transposed_payload = block.get(header_end..)?;
+        let mut transposed = vec![0; transposed_len];
+        model::run::<true>(&mut transposed, transposed_payload, 1)?;
+        let header = if mode == CSV_CODED_DICT {
+            let mut header = vec![0; header_len];
+            model::text_compact::<true>(&mut header, header_payload)?;
+            header
+        } else {
+            if header_payload.len() != header_len {
+                return None;
+            }
+            header_payload.to_vec()
+        };
+        let stream = fields::restore(&transposed, sep)?;
+        return fields::dictionary_restore(&stream, &header, n);
     }
     if mode == 19 || mode == 21 {
         let original_len = num(block.get(1..)?)?;
@@ -735,7 +949,7 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
     }
     if mode == 22 {
         let width = *block.get(1)? as usize;
-        if !(4..=64).contains(&width) || !n.is_multiple_of(width) {
+        if !(4..=64).contains(&width) {
             return None;
         }
         let mut buf = vec![0; n];
@@ -744,6 +958,15 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
             buf[i] ^= buf[i - width];
         }
         return Some(buf);
+    }
+    if mode == PNG {
+        return png::decode(block.get(1..)?, n);
+    }
+    if mode == WORDS {
+        return words::decode(block.get(1..)?, n);
+    }
+    if mode == RECORDS {
+        return records::decode(block.get(2..)?, n, *block.get(1)? as usize);
     }
     let param = *block.get(1)?;
     let payload = &block[2..];
@@ -833,30 +1056,6 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
             Some(out)
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{decode, sparse_mask};
-
-    #[test]
-    fn sparse_mask_restores_repeated_and_coded_exception_values() {
-        let data: Vec<u8> = (0..16_384)
-            .map(|i| if i % 29 == 0 { 7 } else { 0 })
-            .collect();
-        let block = sparse_mask(&data, 0, data.iter().filter(|&&b| b != 0).count()).unwrap();
-        assert_eq!(decode(&block, data.len()).as_deref(), Some(data.as_slice()));
-
-        let mut mixed = vec![0; 16_384];
-        for i in (0..mixed.len()).step_by(31) {
-            mixed[i] = (i % 251 + 1) as u8;
-        }
-        let block = sparse_mask(&mixed, 0, mixed.iter().filter(|&&b| b != 0).count()).unwrap();
-        assert_eq!(
-            decode(&block, mixed.len()).as_deref(),
-            Some(mixed.as_slice())
-        );
     }
 }
 
@@ -956,4 +1155,104 @@ pub fn unpack(data: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     }
     (crc32fast::hash(&out) as usize == crc).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, sparse_mask};
+    use crate::{fields, model};
+
+    #[test]
+    fn packed_records_roundtrip_through_container_and_check_crc() {
+        let mut state = 1234567u32;
+        let mut data = Vec::new();
+        for i in 0..1024u32 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            for value in [i, i * 20, state >> 22, i % 5] {
+                data.extend(value.to_le_bytes());
+            }
+        }
+        let mut arc = super::pack(&data);
+        assert!(arc.len() <= 1322);
+        assert!(super::unpack(&arc).is_some_and(|x| x == data));
+        arc[1] ^= 1;
+        assert!(super::unpack(&arc).is_none());
+    }
+
+    #[test]
+    fn xor_records_restore_partial_last_row() {
+        let data = b"abcd0123abcd4567abcd9";
+        let block = super::candidate(22, 8, &super::xor_records(data, 8), usize::MAX).unwrap();
+        assert_eq!(decode(&block, data.len()).as_deref(), Some(data.as_slice()));
+    }
+
+    #[test]
+    fn compact_zero_mask_and_legacy_header_agree() {
+        let mut data = vec![0; 4096];
+        for i in 0..50 {
+            data[i * 61] = i as u8 + 1;
+        }
+        let block = sparse_mask(&data, 0, 50).unwrap();
+        assert_eq!(block[0], super::ZERO_MASK);
+        let mut legacy = vec![18, 0, block[3], 50, 0, 0, 0];
+        legacy.extend(&block[4..]);
+        for b in [block, legacy] {
+            assert!(decode(&b, data.len()).is_some_and(|x| x == data));
+            assert!(decode(&b[..b.len() - 1], data.len()).is_none());
+        }
+    }
+
+    #[test]
+    fn sparse_mask_restores_repeated_and_coded_exception_values() {
+        let data: Vec<u8> = (0..16_384)
+            .map(|i| if i % 29 == 0 { 7 } else { 0 })
+            .collect();
+        let block = sparse_mask(&data, 0, data.iter().filter(|&&b| b != 0).count()).unwrap();
+        assert_eq!(decode(&block, data.len()).as_deref(), Some(data.as_slice()));
+
+        let mut mixed = vec![0; 16_384];
+        for i in (0..mixed.len()).step_by(31) {
+            mixed[i] = (i % 251 + 1) as u8;
+        }
+        let block = sparse_mask(&mixed, 0, mixed.iter().filter(|&&b| b != 0).count()).unwrap();
+        assert_eq!(
+            decode(&block, mixed.len()).as_deref(),
+            Some(mixed.as_slice())
+        );
+    }
+
+    #[test]
+    fn fixed_word_and_repeat_candidate_restores_english() {
+        let data = b"The compression method predicts patterns in English text.\r\n".repeat(800);
+        let block = super::encode(&data, true);
+        assert!(matches!(block[0], 33..=36));
+        assert_eq!(decode(&block, data.len()).as_deref(), Some(data.as_slice()));
+    }
+
+    #[test]
+    fn csv_dictionary_and_transpose_restore_exact_fields() {
+        let mut data = String::from("id,country,status,note\r\n");
+        for row in 0..256 {
+            data.push_str(&format!(
+                "{row},United States,Qualified,\"same, repeated note\"\r\n"
+            ));
+        }
+        let bytes = data.as_bytes();
+        let (stream, header) = fields::dictionary_encode(bytes, b',').unwrap();
+        let transposed = fields::transpose(&stream, b',').unwrap();
+        let payload = model::run_encode(&transposed, 1, usize::MAX).unwrap();
+        for (mode, header_payload) in [
+            (37, header.clone()),
+            (38, model::text_compact_encode(&header, usize::MAX).unwrap()),
+        ] {
+            let mut block = vec![mode, b','];
+            block.extend((bytes.len() as u32).to_le_bytes());
+            block.extend((header.len() as u32).to_le_bytes());
+            block.extend((header_payload.len() as u32).to_le_bytes());
+            block.extend((transposed.len() as u32).to_le_bytes());
+            block.extend(&header_payload);
+            block.extend(&payload);
+            assert_eq!(decode(&block, bytes.len()).as_deref(), Some(bytes));
+        }
+    }
 }
