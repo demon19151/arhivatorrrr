@@ -732,7 +732,8 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
             if let Some(tokens) = vocab::encode(d) {
                 if let Some(phrases) = repeat::encode_phrases(&tokens) {
                     let limit = best.len().saturating_sub(9);
-                    if let Some(payload) = model::run_encode(&phrases, 1, limit) {
+                    let coded = model::run_encode(&phrases, 1, limit);
+                    if let Some(payload) = coded.as_deref() {
                         if payload.len() + 9 < best.len() {
                             best.clear();
                             best.push(WORD_REPEAT_RUN);
@@ -741,22 +742,16 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
                             best.extend(payload);
                         }
                     }
-                }
-                if let Some(phrases) = repeat::encode_phrases(&tokens) {
-                    let limit = best.len().saturating_sub(13).min(phrases.len());
-                    let coded = model::run_encode(&phrases, 1, limit);
-                    let payload = coded.as_deref().unwrap_or(&phrases);
-                    if payload.len() + 13 < best.len() {
+                    // A second coded pass cannot succeed: after a successful
+                    // first pass its limit is four bytes below that payload;
+                    // after a failed first pass the limit is even smaller.
+                    if phrases.len() + 13 < best.len() {
                         best.clear();
-                        best.push(if coded.is_some() {
-                            PHRASE_RUN
-                        } else {
-                            PHRASE_RAW
-                        });
+                        best.push(PHRASE_RAW);
                         best.extend((d.len() as u32).to_le_bytes());
                         best.extend((tokens.len() as u32).to_le_bytes());
                         best.extend((phrases.len() as u32).to_le_bytes());
-                        best.extend(payload);
+                        best.extend(&phrases);
                     }
                 }
                 if let Some(repeated) = repeat::encode(&tokens) {
