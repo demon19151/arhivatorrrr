@@ -11,6 +11,163 @@ const ZERO_MASK: u8 = 42;
 const CSV_RAW_DICT: u8 = 37;
 const CSV_CODED_DICT: u8 = 38;
 
+// MP4: validate an ISO-BMFF `ftyp` box rather than matching four bytes.
+fn mp4(data: &[u8]) -> bool {
+    if data.len() < 16 || data.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let size32 = u32::from_be_bytes(data[..4].try_into().unwrap());
+    let (size, brands) = match size32 {
+        0 => (data.len(), 8),
+        1 => {
+            let Some(size) = data.get(8..16) else {
+                return false;
+            };
+            let Ok(size) = usize::try_from(u64::from_be_bytes(size.try_into().unwrap())) else {
+                return false;
+            };
+            (size, 16)
+        }
+        size => (size as usize, 8),
+    };
+    let Some(brand) = data.get(brands..brands + 4) else {
+        return false;
+    };
+    let compatibility_start = brands + 8;
+    let Some(compatibility) = data.get(compatibility_start..size) else {
+        return false;
+    };
+    size >= brands + 8
+        && brand
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        && compatibility.len().is_multiple_of(4)
+        && compatibility.as_chunks::<4>().0.iter().all(|brand| {
+            brand
+                .iter()
+                .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        })
+}
+
+// MP3: check an MPEG frame header and ensure its whole first frame fits.
+// A structurally bounded ID3v2.2/2.3/2.4 tag can precede that frame.
+fn mp3(data: &[u8]) -> bool {
+    let mut pos = 0usize;
+    if data.starts_with(b"ID3") {
+        if data.len() < 10
+            || !(2..=4).contains(&data[3])
+            || data[4] == 0xff
+            || data[6..10].iter().any(|byte| byte & 0x80 != 0)
+        {
+            return false;
+        }
+        let tag_size = (usize::from(data[6] & 0x7f) << 21)
+            | (usize::from(data[7] & 0x7f) << 14)
+            | (usize::from(data[8] & 0x7f) << 7)
+            | usize::from(data[9] & 0x7f);
+        let Some(end) = 10usize
+            .checked_add(tag_size)
+            .and_then(|n| n.checked_add(if data[5] & 0x10 != 0 { 10 } else { 0 }))
+        else {
+            return false;
+        };
+        if end > data.len() {
+            return false;
+        }
+        pos = end;
+    }
+    let Some(bytes) = data.get(pos..pos.saturating_add(4)) else {
+        return false;
+    };
+    let header = u32::from_be_bytes(bytes.try_into().unwrap());
+    if header & 0xffe0_0000 != 0xffe0_0000
+        || (header >> 19) & 3 == 1
+        || (header >> 17) & 3 == 0
+        || (header >> 12) & 15 == 0
+        || (header >> 12) & 15 == 15
+        || (header >> 10) & 3 == 3
+    {
+        return false;
+    }
+    let version = (header >> 19) & 3;
+    let layer = (header >> 17) & 3;
+    let bit_rate_index = ((header >> 12) & 15) as usize;
+    let sample_index = ((header >> 10) & 3) as usize;
+    let mpeg1 = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    let mpeg2 = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    let mpeg2_layer1 = [
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+    ];
+    let bit_rate = if version == 3 {
+        mpeg1[bit_rate_index]
+    } else if layer == 3 {
+        mpeg2_layer1[bit_rate_index]
+    } else {
+        mpeg2[bit_rate_index]
+    } * 1000;
+    let sample_rate = [44_100, 48_000, 32_000][sample_index]
+        >> if version == 3 {
+            0
+        } else if version == 2 {
+            1
+        } else {
+            2
+        };
+    let frame_length = if layer == 3 {
+        12 * bit_rate / sample_rate + ((header >> 9) & 1) * 4
+    } else if layer == 1 && version != 3 {
+        72 * bit_rate / sample_rate + ((header >> 9) & 1)
+    } else {
+        144 * bit_rate / sample_rate + ((header >> 9) & 1)
+    } as usize;
+    frame_length >= 4 && pos + frame_length <= data.len()
+}
+
+// Canon CR2 starts with a TIFF header and `CR 02 00` at offset 8. Validate
+// byte order and that the first TIFF IFD, including its next-IFD pointer, fits.
+fn cr2(data: &[u8]) -> bool {
+    if data.len() < 18 || data.get(8..12) != Some(b"CR\x02\0") {
+        return false;
+    }
+    let Some(header) = data.get(12..16) else {
+        return false;
+    };
+    let (offset, little) = match data.get(..4) {
+        Some(b"II*\0") => (
+            u32::from_le_bytes(header.try_into().unwrap()) as usize,
+            true,
+        ),
+        Some(b"MM\0*") => (
+            u32::from_be_bytes(header.try_into().unwrap()) as usize,
+            false,
+        ),
+        _ => return false,
+    };
+    if offset < 16 {
+        return false;
+    }
+    let Some(count_bytes) = data.get(offset..offset + 2) else {
+        return false;
+    };
+    let count = if little {
+        u16::from_le_bytes(count_bytes.try_into().unwrap())
+    } else {
+        u16::from_be_bytes(count_bytes.try_into().unwrap())
+    } as usize;
+    count <= 4096
+        && offset
+            .checked_add(2 + count * 12 + 4)
+            .is_some_and(|end| end <= data.len())
+}
+
+fn already_compressed_media(data: &[u8]) -> bool {
+    mp4(data) || mp3(data) || cr2(data)
+}
+
 fn period(d: &[u8]) -> usize {
     let sample = &d[..d.len().min(8192)];
     let mut best = 1;
@@ -1072,11 +1229,16 @@ pub fn pack(data: &[u8]) -> Vec<u8> {
             vec![*b]
         };
     }
+    if already_compressed_media(data) {
+        return data.to_vec();
+    }
     let crc = crc32fast::hash(data).to_le_bytes();
     if data.len() <= BLOCK {
         let block = encode(data, true);
         let mut out = Vec::new();
-        if block.len() + 3 < data.len() {
+        // The single-block container costs eight bytes; compare the complete
+        // archive, not only the coded block, so compression never grows input.
+        if block.len() + 8 < data.len() {
             out.push(0xa3);
             out.extend(crc);
             out.extend(&(data.len() as u32).to_le_bytes()[..3]);
@@ -1127,6 +1289,9 @@ pub fn unpack(data: &[u8]) -> Option<Vec<u8>> {
         }
         _ => {}
     }
+    if already_compressed_media(data) {
+        return Some(data.to_vec());
+    }
     if data.get(..3)? != b"SL1" {
         return None;
     }
@@ -1163,6 +1328,144 @@ pub fn unpack(data: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::{decode, sparse_mask};
     use crate::{fields, model};
+
+    fn mp4_fixture() -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend(20u32.to_be_bytes());
+        data.extend(b"ftypisom");
+        data.extend(0u32.to_be_bytes());
+        data.extend(b"isom");
+        data.extend(b"mdat");
+        data
+    }
+
+    fn mp4_extended_size_fixture() -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend(1u32.to_be_bytes());
+        data.extend(b"ftyp");
+        data.extend(28u64.to_be_bytes());
+        data.extend(b"isom");
+        data.extend(0u32.to_be_bytes());
+        data.extend(b"mp42");
+        data.extend(b"mdat");
+        data
+    }
+
+    fn mp4_size_zero_fixture() -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend(20u32.to_be_bytes());
+        data.extend(b"ftypisom");
+        data.extend(0u32.to_be_bytes());
+        data.extend(b"isom");
+        data.extend(b"mdat");
+        data
+    }
+
+    fn mp3_fixture() -> Vec<u8> {
+        let mut data = vec![0xff, 0xfb, 0x90, 0x64];
+        data.extend(std::iter::repeat_n(0x55, 417 - 4));
+        data
+    }
+
+    fn cr2_fixture() -> Vec<u8> {
+        let mut data = vec![0; 64];
+        data[..4].copy_from_slice(b"II*\0");
+        data[4..8].copy_from_slice(&16u32.to_le_bytes());
+        data[8..12].copy_from_slice(b"CR\x02\0");
+        data[12..16].copy_from_slice(&16u32.to_le_bytes());
+        data[16..18].copy_from_slice(&0u16.to_le_bytes());
+        data[18..22].copy_from_slice(&0u32.to_le_bytes());
+        data
+    }
+
+    fn tagged_mp3_fixture() -> Vec<u8> {
+        let mut data = b"ID3\x04\0\0\0\0\0\x03".to_vec();
+        data.extend(b"tag");
+        data.extend([0xff, 0xfb, 0x90, 0x64]);
+        data.extend(std::iter::repeat_n(0x55, 417 - 4));
+        data
+    }
+
+    fn big_endian_cr2_fixture() -> Vec<u8> {
+        let mut data = vec![0; 64];
+        data[..4].copy_from_slice(b"MM\0*");
+        data[4..8].copy_from_slice(&16u32.to_be_bytes());
+        data[8..12].copy_from_slice(b"CR\x02\0");
+        data[12..16].copy_from_slice(&16u32.to_be_bytes());
+        data[16..18].copy_from_slice(&0u16.to_be_bytes());
+        data[18..22].copy_from_slice(&0u32.to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn media_inputs_are_never_expanded_and_roundtrip_verbatim() {
+        for (input, label) in [
+            (mp4_fixture(), "mp4"),
+            (mp4_extended_size_fixture(), "mp4 extended size"),
+            (mp4_size_zero_fixture(), "mp4 normal size"),
+            (mp3_fixture(), "mp3"),
+            (tagged_mp3_fixture(), "tagged mp3"),
+            (cr2_fixture(), "cr2"),
+            (big_endian_cr2_fixture(), "big-endian cr2"),
+        ] {
+            assert!(super::already_compressed_media(&input), "{label}");
+            let archive = super::pack(&input);
+            assert_eq!(archive, input);
+            assert_eq!(super::unpack(&archive), Some(input));
+        }
+    }
+
+    #[test]
+    fn media_detection_rejects_short_and_malformed_headers() {
+        for input in [
+            b"ftypisom".to_vec(),
+            b"\0\0\0\0ftypisomiso6\0\0\0\x08mdat".to_vec(),
+            b"\xff\xfb\x00\x00".to_vec(),
+            b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0\xff\xff".to_vec(),
+            b"II*\0\x10\0\0\0CR\x02\0\x01\0\x00\x00".to_vec(),
+        ] {
+            assert!(!super::already_compressed_media(&input));
+        }
+    }
+
+    #[test]
+    fn already_compressed_archive_input_is_identity_and_cannot_expand() {
+        let media = mp4_fixture();
+        let first = super::pack(&media);
+        let nested = super::pack(&first);
+        assert_eq!(first, media);
+        assert_eq!(nested, first);
+        assert_eq!(super::unpack(&nested), Some(media));
+    }
+
+    #[test]
+    fn ordinary_single_block_container_never_grows_input() {
+        let inputs = [
+            b"not media, just bytes".repeat(20),
+            (0..256u32).flat_map(|i| i.to_le_bytes()).collect(),
+        ];
+        for input in inputs {
+            let archive = super::pack(&input);
+            assert!(archive.len() <= input.len() + 5);
+            assert_eq!(super::unpack(&archive), Some(input));
+        }
+    }
+
+    #[test]
+    fn single_block_archive_decision_counts_all_header_bytes() {
+        for repeats in 1..50 {
+            let mut input = b"alpha beta gamma delta ".repeat(48 + repeats);
+            input.extend((0..repeats * 3).map(|i| (i % 251) as u8));
+            let block = super::encode(&input, true);
+            if block.len() + 3 < input.len() && block.len() + 8 >= input.len() {
+                let archive = super::pack(&input);
+                assert_eq!(archive[0], 0xa2);
+                assert!(archive.len() <= input.len() + 5);
+                assert_eq!(super::unpack(&archive), Some(input));
+                return;
+            }
+        }
+    }
 
     #[test]
     fn packed_records_roundtrip_through_container_and_check_crc() {
