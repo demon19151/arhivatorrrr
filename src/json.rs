@@ -12,6 +12,7 @@ const DELTAS: u8 = 5;
 const BOUNDED: u8 = 6;
 const ENTROPY: u8 = 7;
 const DECIMAL: u8 = 8;
+const DELTA_ENTROPY: u8 = 9;
 const TRIM_FRACTION: u8 = 16;
 const DECIMAL_RANGE: u8 = 32;
 const MAX_ROWS: usize = 1 << 16;
@@ -156,6 +157,7 @@ enum Numbers {
     Packed,
     Entropy,
     Decimal,
+    Delta,
 }
 
 fn bounded(values: &[&[u8]], limit: usize, mode: Numbers) -> Option<Vec<u8>> {
@@ -175,7 +177,28 @@ fn bounded(values: &[&[u8]], limit: usize, mode: Numbers) -> Option<Vec<u8>> {
     let span = u32::try_from(max.checked_sub(min)?).ok()?;
     let packing = Packed::new(span, values.len());
     let offsets = numbers.iter().map(|&value| (value - min) as u32);
-    if matches!(mode, Numbers::Entropy | Numbers::Decimal) {
+    if mode == Numbers::Delta {
+        let differences: Vec<i64> = numbers.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let delta_min = *differences.iter().min()?;
+        let delta_max = *differences.iter().max()?;
+        if let Ok(delta_span) = u32::try_from(delta_max - delta_min) {
+            let budget = limit.min(13 + packing.len()).saturating_sub(22);
+            if let Some(coded) = packed::entropy_encode(
+                delta_span,
+                differences.iter().map(|&delta| (delta - delta_min) as u32),
+                budget,
+            ) {
+                let mut out = vec![DELTA_ENTROPY];
+                out.extend(first.to_le_bytes());
+                out.extend(delta_min.to_le_bytes());
+                out.push(delta_span as u8);
+                out.extend((coded.len() as u32).to_le_bytes());
+                out.extend(coded);
+                return Some(out);
+            }
+        }
+    }
+    if matches!(mode, Numbers::Entropy | Numbers::Decimal | Numbers::Delta) {
         let budget = limit.min(13 + packing.len()).saturating_sub(14);
         if let Some(coded) = packed::entropy_encode(span, offsets.clone(), budget) {
             let mut out = vec![ENTROPY];
@@ -611,9 +634,9 @@ impl Template<'_> {
     }
 }
 
-pub fn variants(data: &[u8]) -> [Option<Vec<u8>>; 5] {
+pub fn variants(data: &[u8]) -> [Option<Vec<u8>>; 6] {
     let Some(parsed) = template(data) else {
-        return [None, None, None, None, None];
+        return [None, None, None, None, None, None];
     };
     let original = parsed.encode(data.len(), false, Numbers::Original);
     let padded = data
@@ -656,7 +679,22 @@ pub fn variants(data: &[u8]) -> [Option<Vec<u8>>; 5] {
         .flatten()
         .all(|other| buf != other)
     });
-    [original, alternate, packed, entropy, decimal]
+    let delta = (parsed.rows >= 128)
+        .then(|| parsed.encode(data.len(), true, Numbers::Delta))
+        .flatten()
+        .filter(|buf| {
+            [
+                original.as_ref(),
+                alternate.as_ref(),
+                packed.as_ref(),
+                entropy.as_ref(),
+                decimal.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .all(|other| buf != other)
+        });
+    [original, alternate, packed, entropy, decimal, delta]
 }
 
 fn take<'a>(src: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -883,6 +921,24 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
                     Packed::new(span, rows).read(&mut src, put)?;
                 }
             }
+            DELTA_ENTROPY => {
+                cells = cells.checked_add(rows)?;
+                if cells > MAX_CELLS {
+                    return None;
+                }
+                let mut value = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
+                let minimum = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
+                let span = u32::from(take(&mut src, 1)?[0]);
+                let len = u32::from_le_bytes(take(&mut src, 4)?.try_into().ok()?) as usize;
+                let payload = take(&mut src, len)?;
+                let mut records = records.iter_mut();
+                let mut digits = [0; 20];
+                append(records.next()?, integer_bytes(value, &mut digits))?;
+                packed::entropy_decode(span, rows - 1, payload, |offset| {
+                    value = value.checked_add(minimum.checked_add(i64::from(offset))?)?;
+                    append(records.next()?, integer_bytes(value, &mut digits))
+                })?;
+            }
             DECIMAL => {
                 cells = cells.checked_add(rows)?;
                 if cells > MAX_CELLS {
@@ -928,6 +984,24 @@ mod tests {
     use super::{restore, variants};
 
     #[test]
+    fn skewed_signed_deltas_preserve_canonical_integers() {
+        let mut value = -600i64;
+        let mut rows = Vec::new();
+        for i in 0..512 {
+            value += if i % 17 == 0 { -3 } else { 1 };
+            rows.push(format!(r#"{{"id":{i},"value":{value},"label":"001"}}"#));
+        }
+        let input = format!("[{}]", rows.join(","));
+        let [_, _, _, _, _, delta] = variants(input.as_bytes());
+        let entropy = delta.expect("skewed deltas should produce a candidate");
+        assert_eq!(
+            restore(&entropy, input.len()).as_deref(),
+            Some(input.as_bytes())
+        );
+        assert!(restore(&entropy[..entropy.len() - 1], input.len()).is_none());
+    }
+
+    #[test]
     fn numbered_lines_restore_padded_counters_crlf_and_tail() {
         let mut data = Vec::new();
         for i in 992..1012 {
@@ -957,7 +1031,7 @@ mod tests {
             ));
         }
         let data = format!("[\r\n{}\r\n]", rows.join(",\r\n"));
-        let [_, _, _, _, decimal] = variants(data.as_bytes());
+        let [_, _, _, _, decimal, _] = variants(data.as_bytes());
         let decimal = decimal.expect("decimal columns should be packed");
         assert_eq!(
             restore(&decimal, data.len()).as_deref(),
@@ -981,7 +1055,7 @@ mod tests {
             ));
         }
         data.push_str("\n]\r\n");
-        let [_, _, packed, entropy, _] = variants(data.as_bytes());
+        let [_, _, packed, entropy, ..] = variants(data.as_bytes());
         let entropy = entropy.unwrap();
         assert!(entropy.len() < packed.unwrap().len());
         assert_eq!(

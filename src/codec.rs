@@ -10,6 +10,8 @@ const WORDS: u8 = 41;
 const ZERO_MASK: u8 = 42;
 const CSV_RAW_DICT: u8 = 37;
 const CSV_CODED_DICT: u8 = 38;
+const PHRASE_RUN: u8 = 43;
+const PHRASE_RAW: u8 = 44;
 
 // MP4: validate an ISO-BMFF `ftyp` box rather than matching four bytes.
 fn mp4(data: &[u8]) -> bool {
@@ -686,8 +688,13 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
     // a much shorter sequence of column values.
     let mut jobs = Vec::new();
     if is_json {
-        let [original, alternate, packed, entropy, decimal] = json::variants(d);
-        for numeric in packed.into_iter().chain(entropy).chain(decimal) {
+        let [original, alternate, packed, entropy, decimal, delta] = json::variants(d);
+        for numeric in packed
+            .into_iter()
+            .chain(entropy)
+            .chain(decimal)
+            .chain(delta)
+        {
             jobs.push((17, 0, Some(numeric)));
         }
         for buf in original.into_iter().chain(alternate) {
@@ -722,6 +729,23 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         let text_like = letters * 2 >= d.len() && line_breaks >= d.len() / 1000;
         if text_like && d.len() <= 262_144 {
             if let Some(tokens) = vocab::encode(d) {
+                if let Some(phrases) = repeat::encode_phrases(&tokens) {
+                    let limit = best.len().saturating_sub(13).min(phrases.len());
+                    let coded = model::run_encode(&phrases, 1, limit);
+                    let payload = coded.as_deref().unwrap_or(&phrases);
+                    if payload.len() + 13 < best.len() {
+                        best.clear();
+                        best.push(if coded.is_some() {
+                            PHRASE_RUN
+                        } else {
+                            PHRASE_RAW
+                        });
+                        best.extend((d.len() as u32).to_le_bytes());
+                        best.extend((tokens.len() as u32).to_le_bytes());
+                        best.extend((phrases.len() as u32).to_le_bytes());
+                        best.extend(payload);
+                    }
+                }
                 if let Some(repeated) = repeat::encode(&tokens) {
                     let limit = best.len().saturating_sub(13).min(repeated.len());
                     let compressed = model::run_encode(&repeated, 1, limit);
@@ -1124,6 +1148,26 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
     if mode == WORDS {
         return words::decode(block.get(1..)?, n);
     }
+    if mode == PHRASE_RUN || mode == PHRASE_RAW {
+        let original_len = num(block.get(1..)?)?;
+        let token_len = num(block.get(5..)?)?;
+        let phrase_len = num(block.get(9..)?)?;
+        if original_len != n || token_len >= n || phrase_len >= token_len {
+            return None;
+        }
+        let phrases = if mode == PHRASE_RUN {
+            let mut phrases = vec![0; phrase_len];
+            model::run::<true>(&mut phrases, block.get(13..)?, 1)?;
+            phrases
+        } else {
+            let phrases = block.get(13..)?;
+            if phrases.len() != phrase_len {
+                return None;
+            }
+            phrases.to_vec()
+        };
+        return vocab::restore(&repeat::decode_phrases(&phrases, token_len)?, n);
+    }
     if mode == RECORDS {
         return records::decode(block.get(2..)?, n, *block.get(1)? as usize);
     }
@@ -1327,7 +1371,7 @@ pub fn unpack(data: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{decode, sparse_mask};
-    use crate::{fields, model};
+    use crate::{fields, model, repeat, vocab};
 
     fn mp4_fixture() -> Vec<u8> {
         let mut data = Vec::new();
@@ -1530,8 +1574,18 @@ mod tests {
     fn fixed_word_and_repeat_candidate_restores_english() {
         let data = b"The compression method predicts patterns in English text.\r\n".repeat(800);
         let block = super::encode(&data, true);
-        assert!(matches!(block[0], 33..=36));
+        assert!(matches!(block[0], 33..=36 | 43..=44));
         assert_eq!(decode(&block, data.len()).as_deref(), Some(data.as_slice()));
+    }
+
+    #[test]
+    fn phrase_repeat_restores_even_when_overlap_crosses_tokens() {
+        let data = b"The swift fox, the quiet fox, and the swift fox.\r\n".repeat(300);
+        let tokens = vocab::encode(&data).unwrap();
+        let encoded = repeat::encode_phrases(&tokens).unwrap();
+        let restored_tokens = repeat::decode_phrases(&encoded, tokens.len()).unwrap();
+        assert_eq!(restored_tokens, tokens);
+        assert_eq!(vocab::restore(&restored_tokens, data.len()), Some(data));
     }
 
     #[test]

@@ -47,6 +47,14 @@ def samples():
     yield 'csv-repeated-values', ('id,country,status,note\r\n' + ''.join(
           f'{i},United States,Qualified,"same, repeated note"\r\n' for i in range(256))).encode()
     yield 'binary-record-xor', b''.join(struct.pack('<IIII', i, i*20, i%997, i%7) for i in range(12000))
+    delta_rng = random.Random(2027)
+    timestamp = 1_700_000_000
+    delta_records = []
+    for i in range(4096):
+        timestamp = (timestamp + (60 if delta_rng.randrange(100) < 96 else delta_rng.choice((-20,10,100,180)))) & 0xffffffff
+        delta_records.append((i, timestamp, delta_rng.randrange(1000), i%8))
+    yield 'binary-skewed-deltas', b''.join(struct.pack('<IIII', *row) for row in delta_records)
+    yield 'json-skewed-deltas', json.dumps([{'id':i,'time':t,'value':v} for i,t,v,_ in delta_records]).encode()
     yield 'json', json.dumps([{'id':i,'value':'длинная строка для проверки повторений','key':i%50} for i in range(1000)],ensure_ascii=False).encode()
     rows = [{'id':f'X{i:04}', 'meta':{'count':110-i, 'label':'город, "А"\\Б'},
              'value':['', 'текст', 'x,y'][i%3], 'negative':-700+i*13,

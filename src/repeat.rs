@@ -14,6 +14,10 @@ pub fn encode_short(d: &[u8]) -> Option<Vec<u8>> {
     encode_min(d, 8)
 }
 
+pub fn encode_phrases(d: &[u8]) -> Option<Vec<u8>> {
+    encode_min(d, 4)
+}
+
 fn encode_min(d: &[u8], min_len: usize) -> Option<Vec<u8>> {
     if d.len() < min_len * 4 || d.len() < 8 {
         return None;
@@ -22,7 +26,10 @@ fn encode_min(d: &[u8], min_len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut start, mut i) = (0, 0);
     while i + min_len <= d.len() {
-        let key = u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+        let mut key_bytes = [0; 8];
+        let key_len = (d.len() - i).min(8);
+        key_bytes[..key_len].copy_from_slice(&d[i..i + key_len]);
+        let key = u64::from_le_bytes(key_bytes);
         let k = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (seen.len() - 1);
         let j = seen[k];
         seen[k] = i;
@@ -69,6 +76,11 @@ pub fn decode(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
 pub fn decode_short(src: &[u8], n: usize) -> Option<Vec<u8>> {
     let mut src = src;
     decode_min(&mut src, n, 8)
+}
+
+pub fn decode_phrases(src: &[u8], n: usize) -> Option<Vec<u8>> {
+    let mut src = src;
+    decode_min(&mut src, n, 4)
 }
 
 fn decode_min(src: &mut &[u8], n: usize, min_len: usize) -> Option<Vec<u8>> {

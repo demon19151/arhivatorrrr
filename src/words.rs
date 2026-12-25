@@ -8,9 +8,96 @@ const MAX_GAPS: usize = 128;
 const FRONT_CODED: u8 = 4;
 const LINE_CONTEXT: u8 = 8;
 const LINE_POSITIONS: usize = 32;
+const UNICODE_CASE: u8 = 32;
 
 fn word(b: u8) -> bool {
     b.is_ascii_alphabetic() || b >= 128
+}
+
+fn first_len(byte: u8) -> usize {
+    if byte < 0x80 {
+        1
+    } else {
+        byte.leading_ones() as usize
+    }
+}
+
+fn mapped_first(data: &[u8], upper: bool) -> Option<[u8; 4]> {
+    let first = *data.first()?;
+    let len = if first < 0x80 {
+        1
+    } else if first & 0xe0 == 0xc0 {
+        2
+    } else if first & 0xf0 == 0xe0 {
+        3
+    } else if first & 0xf8 == 0xf0 {
+        4
+    } else {
+        return None;
+    };
+    let text = std::str::from_utf8(data.get(..len)?).ok()?;
+    let mut chars = text.chars();
+    let character = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let mut encoded = [0; 4];
+    let character = if upper {
+        let mut mapped = character.to_uppercase();
+        let result = mapped.next()?;
+        if mapped.next().is_some() {
+            return None;
+        }
+        result
+    } else {
+        let mut mapped = character.to_lowercase();
+        let result = mapped.next()?;
+        if mapped.next().is_some() {
+            return None;
+        }
+        result
+    };
+    if character.len_utf8() != len {
+        return None;
+    }
+    character.encode_utf8(&mut encoded);
+    Some(encoded)
+}
+
+fn normalize_first(data: &[u8], scratch: &mut [u8; 255]) -> (bool, bool) {
+    if data[0].is_ascii_uppercase() {
+        scratch[..data.len()].copy_from_slice(data);
+        scratch[0].make_ascii_lowercase();
+        return (true, true);
+    }
+    if let Some(mapped) = mapped_first(data, false) {
+        let len = first_len(data[0]);
+        if mapped[..len] != data[..len] {
+            scratch[..data.len()].copy_from_slice(data);
+            scratch[..len].copy_from_slice(&mapped[..len]);
+            let upper = mapped_first(data, true).is_some_and(|upper| upper[..len] == data[..len]);
+            return (true, upper);
+        }
+    }
+    (false, false)
+}
+
+fn caseable_first(data: &[u8]) -> bool {
+    data.first().is_some_and(u8::is_ascii_lowercase)
+        || mapped_first(data, true)
+            .is_some_and(|mapped| mapped[..first_len(data[0])] != data[..first_len(data[0])])
+}
+
+fn uppercase_first(data: &mut [u8]) {
+    if let Some(first) = data.first_mut().filter(|byte| byte.is_ascii_lowercase()) {
+        first.make_ascii_uppercase();
+        return;
+    }
+    let Some(mapped) = mapped_first(data, true) else {
+        return;
+    };
+    let len = first_len(data[0]);
+    data[..len].copy_from_slice(&mapped[..len]);
 }
 
 #[derive(Default, Clone)]
@@ -107,12 +194,9 @@ pub fn encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
         if i - start > 255 {
             return None;
         }
-        let upper = data[start].is_ascii_uppercase();
-        let key = if upper {
-            let key = &mut lowercase[..i - start];
-            key.copy_from_slice(&data[start..i]);
-            key[0].make_ascii_lowercase();
-            &*key
+        let (changed, upper) = normalize_first(&data[start..i], &mut lowercase);
+        let key = if changed {
+            &lowercase[..i - start]
         } else {
             &data[start..i]
         };
@@ -191,7 +275,7 @@ fn encode_variant(
         return None;
     }
     let compressed = model::text_compact_encode(&dict, limit.checked_sub(13)?)?;
-    let mut out = vec![kind as u8 | if front { FRONT_CODED } else { 0 }];
+    let mut out = vec![kind as u8 | UNICODE_CASE | if front { FRONT_CODED } else { 0 }];
     out.extend((dict.len() as u32).to_le_bytes());
     out.extend((compressed.len() as u32).to_le_bytes());
     out.extend(compressed);
@@ -234,7 +318,7 @@ fn encode_symbols(
         };
         if kind == 0 {
             after_break = entry != b" ";
-        } else if entry[0].is_ascii_lowercase() {
+        } else if caseable_first(entry) {
             case[after_break as usize].bit::<false>(&mut coder, upper as usize)?;
         }
         kind ^= 1;
@@ -278,7 +362,7 @@ pub fn decode(payload: &[u8], n: usize) -> Option<Vec<u8>> {
     let mut kind = (flags & 1) as usize;
     let len = u32::from_le_bytes(payload.get(1..5)?.try_into().ok()?) as usize;
     let coded = u32::from_le_bytes(payload.get(5..9)?.try_into().ok()?) as usize;
-    if flags & !(1 | FRONT_CODED | LINE_CONTEXT) != 0 || len > n / 2 {
+    if flags & !(1 | FRONT_CODED | LINE_CONTEXT | UNICODE_CASE) != 0 || len > n / 2 {
         return None;
     }
     let (compressed, stream) = payload.get(9..)?.split_at_checked(coded)?;
@@ -310,10 +394,13 @@ pub fn decode(payload: &[u8], n: usize) -> Option<Vec<u8>> {
         out.extend_from_slice(entry);
         if kind == 0 {
             after_break = entry != b" ";
-        } else if entry[0].is_ascii_lowercase()
-            && case[after_break as usize].bit::<true>(&mut coder, 0)? == 1
+        } else if if flags & UNICODE_CASE != 0 {
+            caseable_first(entry)
+        } else {
+            entry[0].is_ascii_lowercase()
+        } && case[after_break as usize].bit::<true>(&mut coder, 0)? == 1
         {
-            out[start].make_ascii_uppercase();
+            uppercase_first(&mut out[start..start + entry.len()]);
         }
         kind ^= 1;
     }
