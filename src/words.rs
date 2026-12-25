@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 const MAX_WORDS: usize = 4096;
 const MAX_GAPS: usize = 128;
+const FRONT_CODED: u8 = 4;
+const LINE_CONTEXT: u8 = 8;
+const LINE_POSITIONS: usize = 32;
 
 fn word(b: u8) -> bool {
     b.is_ascii_alphabetic() || b >= 128
@@ -35,16 +38,56 @@ impl Alphabet {
     }
 
     fn symbol<const READ: bool>(&mut self, coder: &mut Range, id: usize) -> Option<&[u8]> {
-        let (mut lo, mut hi) = (0, self.entries.len());
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2;
-            if self.counts[mid].bit::<READ>(coder, usize::from(id >= mid))? == 1 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+        let id = symbol::<READ>(coder, &mut self.counts, id)?;
+        self.entries.get(id).map(Vec::as_slice)
+    }
+}
+
+fn symbol<const READ: bool>(coder: &mut Range, counts: &mut [Counts], id: usize) -> Option<usize> {
+    let (mut low, mut high) = (0, counts.len());
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if counts[mid].bit::<READ>(coder, usize::from(id >= mid))? == 1 {
+            low = mid;
+        } else {
+            high = mid;
         }
-        Some(&self.entries[lo])
+    }
+    Some(low)
+}
+
+// Line breaks are rare at the start of a line and more likely near its end.
+// Each word position predicts separators independently of the word dictionary.
+struct Lines {
+    counts: Vec<Counts>,
+    gap_count: usize,
+    position: usize,
+}
+
+impl Lines {
+    fn new(gap_count: usize) -> Self {
+        Self {
+            counts: vec![Counts::default(); LINE_POSITIONS * gap_count],
+            gap_count,
+            position: 0,
+        }
+    }
+
+    fn gap<'a, const READ: bool>(
+        &mut self,
+        coder: &mut Range,
+        gaps: &'a [Vec<u8>],
+        id: usize,
+    ) -> Option<&'a [u8]> {
+        let start = self.position * self.gap_count;
+        let id = symbol::<READ>(coder, &mut self.counts[start..start + self.gap_count], id)?;
+        let gap = &gaps[id];
+        self.position = if gap.contains(&b'\n') {
+            0
+        } else {
+            (self.position + 1).min(LINE_POSITIONS - 1)
+        };
+        Some(gap)
     }
 }
 
@@ -52,8 +95,8 @@ pub fn encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     let mut ids = HashMap::new();
     let mut entries = [Vec::new(), Vec::new()];
     let mut symbols = Vec::new();
-    let mut dict = Vec::new();
     let mut i = 0;
+    let mut lowercase = [0u8; 255];
     while i < data.len() {
         let start = i;
         let is_word = word(data[i]);
@@ -65,12 +108,16 @@ pub fn encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
             return None;
         }
         let upper = data[start].is_ascii_uppercase();
-        let mut key = [0u8; 255];
-        let key = &mut key[..i - start];
-        key.copy_from_slice(&data[start..i]);
-        key[0].make_ascii_lowercase();
+        let key = if upper {
+            let key = &mut lowercase[..i - start];
+            key.copy_from_slice(&data[start..i]);
+            key[0].make_ascii_lowercase();
+            &*key
+        } else {
+            &data[start..i]
+        };
         let list = &mut entries[is_word as usize];
-        let id = if let Some(&id) = ids.get(&*key) {
+        let id = if let Some(&id) = ids.get(key) {
             id
         } else {
             if list.len() >= if is_word { MAX_WORDS } else { MAX_GAPS } {
@@ -86,28 +133,105 @@ pub fn encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     if entries[0].is_empty() || entries[1].is_empty() || entries[1].len() * 12 > symbols.len() {
         return None;
     }
-    for list in &entries {
-        dict.extend((list.len() as u16).to_le_bytes());
-        for entry in list {
-            dict.push(entry.len() as u8);
-            dict.extend(entry);
+    let kind = word(data[0]) as usize;
+    let mut best = encode_variant(&entries, &symbols, kind, data.len(), limit, false);
+    // A second pass pays off when the dictionary itself is substantial.
+    if entries[1].len() >= 64 {
+        let mut remap = [Vec::new(), Vec::new()];
+        for (list, remap) in entries.iter_mut().zip(&mut remap) {
+            let mut indexed: Vec<_> = std::mem::take(list).into_iter().enumerate().collect();
+            indexed.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+            remap.resize(indexed.len(), 0);
+            for (new, (old, entry)) in indexed.into_iter().enumerate() {
+                remap[old] = new as u16;
+                list.push(entry);
+            }
+        }
+        for (index, (id, _)) in symbols.iter_mut().enumerate() {
+            *id = remap[kind ^ (index & 1)][*id as usize];
+        }
+        let room = best.as_ref().map_or(limit, Vec::len);
+        if let Some(front) = encode_variant(&entries, &symbols, kind, data.len(), room, true) {
+            best = Some(front);
         }
     }
-    if dict.len() > data.len() / 2 {
+    best
+}
+
+fn encode_variant(
+    entries: &[Vec<Vec<u8>>; 2],
+    symbols: &[(u16, bool)],
+    kind: usize,
+    size: usize,
+    limit: usize,
+    front: bool,
+) -> Option<Vec<u8>> {
+    let mut dict = Vec::new();
+    for list in entries {
+        dict.extend((list.len() as u16).to_le_bytes());
+        let mut previous: &[u8] = &[];
+        for entry in list {
+            let shared = if front {
+                let shared = previous
+                    .iter()
+                    .zip(entry)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                dict.push(shared as u8);
+                shared
+            } else {
+                0
+            };
+            dict.push((entry.len() - shared) as u8);
+            dict.extend(&entry[shared..]);
+            previous = entry;
+        }
+    }
+    if dict.len() > size / 2 {
         return None;
     }
-    let compressed = model::text_compact_encode(&dict, limit.checked_sub(9)?)?;
-    let mut out = vec![word(data[0]) as u8];
+    let compressed = model::text_compact_encode(&dict, limit.checked_sub(13)?)?;
+    let mut out = vec![kind as u8 | if front { FRONT_CODED } else { 0 }];
     out.extend((dict.len() as u32).to_le_bytes());
     out.extend((compressed.len() as u32).to_le_bytes());
     out.extend(compressed);
-    let mut alphabets = entries.map(Alphabet::new);
+    let room = limit.checked_sub(out.len())?;
+    let plain = encode_symbols(entries, symbols, kind, room, false);
+    let line_stream = symbols.len() >= 2048
+        && (2..=24).contains(&entries[0].len())
+        && entries[0].iter().any(|gap| gap.contains(&b'\n'));
+    if line_stream {
+        let room = plain.as_ref().map_or(room, Vec::len);
+        if let Some(stream) = encode_symbols(entries, symbols, kind, room, true) {
+            out[0] |= LINE_CONTEXT;
+            out.extend(stream);
+            return Some(out);
+        }
+    }
+    out.extend(plain?);
+    Some(out)
+}
+
+fn encode_symbols(
+    entries: &[Vec<Vec<u8>>; 2],
+    symbols: &[(u16, bool)],
+    mut kind: usize,
+    limit: usize,
+    line_context: bool,
+) -> Option<Vec<u8>> {
+    let mut alphabets = entries.clone().map(Alphabet::new);
     let mut case = [Counts::default(), Counts::default()];
     let mut after_break = true;
-    let mut kind = out[0] as usize;
     let mut coder = Range::new::<false>(&[])?;
-    for (id, upper) in symbols {
-        let entry = alphabets[kind].symbol::<false>(&mut coder, id as usize)?;
+    let mut lines = line_context.then(|| Lines::new(entries[0].len()));
+    for (i, &(id, upper)) in symbols.iter().enumerate() {
+        if i % 128 == 0 && coder.bytes_written() + 4 >= limit {
+            return None;
+        }
+        let entry = match (kind, &mut lines) {
+            (0, Some(lines)) => lines.gap::<false>(&mut coder, &entries[0], id as usize)?,
+            _ => alphabets[kind].symbol::<false>(&mut coder, id as usize)?,
+        };
         if kind == 0 {
             after_break = entry != b" ";
         } else if entry[0].is_ascii_lowercase() {
@@ -115,44 +239,56 @@ pub fn encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
         }
         kind ^= 1;
     }
-    out.extend(coder.finish::<false>()?);
-    (out.len() < limit).then_some(out)
+    let stream = coder.finish::<false>()?;
+    (stream.len() < limit).then_some(stream)
 }
 
-fn alphabet(dict: &mut &[u8], max: usize) -> Option<Alphabet> {
+fn alphabet(dict: &mut &[u8], max: usize, front: bool) -> Option<Alphabet> {
     let (count, rest) = dict.split_at_checked(2)?;
     let count = u16::from_le_bytes(count.try_into().ok()?) as usize;
     if !(1..=max).contains(&count) {
         return None;
     }
     *dict = rest;
-    let mut entries = Vec::with_capacity(count);
+    let mut entries: Vec<Vec<u8>> = Vec::with_capacity(count);
     for _ in 0..count {
+        let prefix = if front {
+            let (&shared, rest) = dict.split_first()?;
+            *dict = rest;
+            let previous = entries.last().map_or(&[][..], Vec::as_slice);
+            previous.get(..shared as usize)?
+        } else {
+            &[]
+        };
         let (&len, rest) = dict.split_first()?;
-        if len == 0 {
+        if !(1..=255).contains(&(len as usize + prefix.len())) {
             return None;
         }
-        let (entry, rest) = rest.split_at_checked(len as usize)?;
+        let (suffix, rest) = rest.split_at_checked(len as usize)?;
         *dict = rest;
-        entries.push(entry.to_vec());
+        let mut entry = prefix.to_vec();
+        entry.extend_from_slice(suffix);
+        entries.push(entry);
     }
     Some(Alphabet::new(entries))
 }
 
 pub fn decode(payload: &[u8], n: usize) -> Option<Vec<u8>> {
-    let mut kind = *payload.first()? as usize;
+    let flags = *payload.first()?;
+    let mut kind = (flags & 1) as usize;
     let len = u32::from_le_bytes(payload.get(1..5)?.try_into().ok()?) as usize;
     let coded = u32::from_le_bytes(payload.get(5..9)?.try_into().ok()?) as usize;
-    if kind > 1 || len > n / 2 {
+    if flags & !(1 | FRONT_CODED | LINE_CONTEXT) != 0 || len > n / 2 {
         return None;
     }
     let (compressed, stream) = payload.get(9..)?.split_at_checked(coded)?;
     let mut bytes = vec![0; len];
     model::text_compact::<true>(&mut bytes, compressed)?;
     let mut dict = bytes.as_slice();
+    let front = flags & FRONT_CODED != 0;
     let mut alphabets = [
-        alphabet(&mut dict, MAX_GAPS)?,
-        alphabet(&mut dict, MAX_WORDS)?,
+        alphabet(&mut dict, MAX_GAPS, front)?,
+        alphabet(&mut dict, MAX_WORDS, front)?,
     ];
     if !dict.is_empty() {
         return None;
@@ -161,8 +297,12 @@ pub fn decode(payload: &[u8], n: usize) -> Option<Vec<u8>> {
     let mut after_break = true;
     let mut coder = Range::new::<true>(stream)?;
     let mut out = Vec::with_capacity(n);
+    let mut lines = (flags & LINE_CONTEXT != 0).then(|| Lines::new(alphabets[0].entries.len()));
     while out.len() < n {
-        let entry = alphabets[kind].symbol::<true>(&mut coder, 0)?;
+        let entry = match (kind, &mut lines) {
+            (0, Some(lines)) => lines.gap::<true>(&mut coder, &alphabets[0].entries, 0)?,
+            _ => alphabets[kind].symbol::<true>(&mut coder, 0)?,
+        };
         if entry.len() > n - out.len() {
             return None;
         }
@@ -184,6 +324,39 @@ pub fn decode(payload: &[u8], n: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{decode, encode};
+
+    #[test]
+    fn line_model_preserves_mixed_endings_and_trailing_word() {
+        let mut data = Vec::new();
+        for row in 0..500 {
+            for word in 0..8 + row % 5 {
+                if word != 0 {
+                    data.push(b' ');
+                }
+                data.extend_from_slice([b"alpha".as_slice(), b"beta", b"gamma"][(word + row) % 3]);
+            }
+            data.extend_from_slice(if row % 3 == 0 { b"!\r\n" } else { b".\n" });
+        }
+        data.extend_from_slice(b"end");
+        let coded = encode(&data, data.len()).unwrap();
+        assert_ne!(coded[0] & super::LINE_CONTEXT, 0);
+        assert_eq!(decode(&coded, data.len()).as_deref(), Some(data.as_slice()));
+        assert!(decode(&coded[..coded.len() - 1], data.len()).is_none());
+    }
+
+    #[test]
+    fn front_dictionary_restores_prefixes_and_case() {
+        let entries = [
+            vec![b" ".to_vec()],
+            vec![b"arch".to_vec(), b"archive".to_vec()],
+        ];
+        let symbols = [(0, true), (0, false), (1, false), (0, false)].repeat(50);
+        let original = b"Arch archive ".repeat(50);
+        let encoded =
+            super::encode_variant(&entries, &symbols, 1, original.len(), original.len(), true)
+                .unwrap();
+        assert_eq!(decode(&encoded, original.len()), Some(original));
+    }
     #[test]
     fn keeps_capitalization_mixed_bytes_and_separators() {
         let mut d = "\tHello hello!\r\nПривет, мир. HELLO\n"

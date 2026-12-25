@@ -7,6 +7,10 @@ pub(crate) struct Range<'a> {
     output: Vec<u8>,
 }
 impl Range<'_> {
+    pub(crate) fn bytes_written(&self) -> usize {
+        self.output.len()
+    }
+
     pub(crate) fn new<const READ: bool>(input: &[u8]) -> Option<Range<'_>> {
         let mut r = Range {
             lo: 0,

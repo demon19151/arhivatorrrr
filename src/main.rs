@@ -6,6 +6,7 @@ mod codec;
 mod fields;
 mod json;
 mod model;
+mod packed;
 mod png;
 mod records;
 mod repeat;

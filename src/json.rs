@@ -1,5 +1,6 @@
 // Lossless template for arrays of objects. Values are borrowed byte slices;
 // even quoting, escape sequences, and whitespace are part of the template.
+use crate::packed::{self, Packed};
 use std::collections::HashMap;
 
 const END: u8 = 0;
@@ -8,6 +9,11 @@ const DICT: u8 = 2;
 const SERIES: u8 = 3;
 const FIXED: u8 = 4;
 const DELTAS: u8 = 5;
+const BOUNDED: u8 = 6;
+const ENTROPY: u8 = 7;
+const DECIMAL: u8 = 8;
+const TRIM_FRACTION: u8 = 16;
+const DECIMAL_RANGE: u8 = 32;
 const MAX_ROWS: usize = 1 << 16;
 const MAX_CELLS: usize = 1 << 20;
 
@@ -142,14 +148,149 @@ fn progression(values: &[&[u8]], padded: bool) -> Option<(usize, i64, i64)> {
     Some((width, first, step))
 }
 
+// Canonical integers can be written back without any spelling metadata.
+// Strings with padding, decimals and alternate spellings keep their bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Numbers {
+    Original,
+    Packed,
+    Entropy,
+    Decimal,
+}
+
+fn bounded(values: &[&[u8]], limit: usize, mode: Numbers) -> Option<Vec<u8>> {
+    if values.len() < 32 || limit <= 13 {
+        return None;
+    }
+    let first = integer(values[0])?;
+    let (mut min, mut max) = (first, first);
+    let mut numbers = Vec::with_capacity(values.len());
+    numbers.push(first);
+    for value in &values[1..] {
+        let value = integer(value)?;
+        numbers.push(value);
+        min = min.min(value);
+        max = max.max(value);
+    }
+    let span = u32::try_from(max.checked_sub(min)?).ok()?;
+    let packing = Packed::new(span, values.len());
+    let offsets = numbers.iter().map(|&value| (value - min) as u32);
+    if matches!(mode, Numbers::Entropy | Numbers::Decimal) {
+        let budget = limit.min(13 + packing.len()).saturating_sub(14);
+        if let Some(coded) = packed::entropy_encode(span, offsets.clone(), budget) {
+            let mut out = vec![ENTROPY];
+            out.extend(min.to_le_bytes());
+            out.push(span as u8);
+            out.extend((coded.len() as u32).to_le_bytes());
+            out.extend(coded);
+            return Some(out);
+        }
+    }
+    if 13 + packing.len() >= limit {
+        return None;
+    }
+    let mut out = vec![BOUNDED];
+    out.extend(min.to_le_bytes());
+    out.extend(span.to_le_bytes());
+    packing.write(&mut out, offsets);
+    Some(out)
+}
+
 fn terminated(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
     out.push(0);
 }
 
+// Keep the spelling of decimal values: parse digits only and recognize
+// either a fixed fractional width or trimming down to at least one digit.
+fn decimal(value: &[u8]) -> Option<(i64, usize, bool)> {
+    let negative = value.first() == Some(&b'-');
+    let digits = &value[usize::from(negative)..];
+    let point = digits.iter().position(|&byte| byte == b'.')?;
+    let whole = &digits[..point];
+    let fraction = &digits[point + 1..];
+    if whole.is_empty()
+        || (whole.len() > 1 && whole[0] == b'0')
+        || !(1..=9).contains(&fraction.len())
+        || whole.len() + fraction.len() > 18
+    {
+        return None;
+    }
+    let width = fraction.len();
+    let magnitude = number(whole)? * 10i64.pow(width as u32) + number(fraction)?;
+    if negative && magnitude == 0 {
+        return None;
+    }
+    Some((
+        if negative { -magnitude } else { magnitude },
+        width,
+        width > 1 && fraction.last() == Some(&b'0'),
+    ))
+}
+
+fn decimal_column(values: &[&[u8]]) -> Option<Vec<u8>> {
+    if values.len() < 16 {
+        return None;
+    }
+    decimal(values[0])?;
+    decimal(values[1])?;
+    let mut parsed = Vec::with_capacity(values.len());
+    let (mut low_width, mut width) = (9, 0);
+    let mut trailing_zeros = false;
+    for value in values {
+        let (scaled, digits, padded) = decimal(value)?;
+        low_width = low_width.min(digits);
+        width = width.max(digits);
+        trailing_zeros |= padded;
+        parsed.push((scaled, digits));
+    }
+    let trim = low_width != width;
+    if trim && trailing_zeros {
+        return None;
+    }
+
+    let scaled =
+        |&(value, digits): &(i64, usize)| value.checked_mul(10i64.pow((width - digits) as u32));
+    let first = scaled(&parsed[0])?;
+    let step = scaled(&parsed[1])?.checked_sub(first)?;
+    let (mut min, mut max) = (first, first);
+    let mut expected = Some(first);
+    let mut series = true;
+    let mut column = Vec::with_capacity(values.len());
+    for value in parsed.iter().map(scaled) {
+        let value = value?;
+        min = min.min(value);
+        max = max.max(value);
+        series &= expected == Some(value);
+        expected = expected.and_then(|previous| previous.checked_add(step));
+        column.push(value);
+    }
+    let mut flags = width as u8 | if trim { TRIM_FRACTION } else { 0 };
+    if series {
+        let mut out = vec![DECIMAL, flags];
+        out.extend(first.to_le_bytes());
+        out.extend(step.to_le_bytes());
+        return Some(out);
+    }
+    let span = u32::try_from(max.checked_sub(min)?).ok()?;
+    let packing = Packed::new(span, values.len());
+    if 14 + packing.len() >= values.iter().map(|value| value.len()).sum() {
+        return None;
+    }
+    flags |= DECIMAL_RANGE;
+    let mut out = vec![DECIMAL, flags];
+    out.extend(min.to_le_bytes());
+    out.extend(span.to_le_bytes());
+    packing.write(
+        &mut out,
+        column.into_iter().map(|value| (value - min) as u32),
+    );
+    Some(out)
+}
+
 // Literal fragments surround each column. Strip common affixes without
 // splitting a decimal run, so e.g. user009@example.org ... user100@... works.
-fn column(out: &mut Vec<u8>, values: &mut [&[u8]], padded: bool) {
+fn column(out: &mut Vec<u8>, values: &mut [&[u8]], padded: bool, numbers: Numbers) {
     let first = values[0];
     let mut left = first.len();
     for value in &values[1..] {
@@ -163,6 +304,12 @@ fn column(out: &mut Vec<u8>, values: &mut [&[u8]], padded: bool) {
         out.extend_from_slice(first);
         return;
     }
+    let start = out.len();
+    let decimal = if numbers == Numbers::Decimal {
+        decimal_column(values)
+    } else {
+        None
+    };
     if values.iter().any(|s| s.len() < left) {
         strings(out, values);
         return;
@@ -199,12 +346,21 @@ fn column(out: &mut Vec<u8>, values: &mut [&[u8]], padded: bool) {
         let mut raw = Vec::new();
         strings(&mut raw, values);
         if let Some(delta) = deltas(values).filter(|delta| delta.len() < raw.len()) {
-            out.extend(delta);
-        } else {
-            out.extend(raw);
+            raw = delta;
         }
+        if numbers != Numbers::Original {
+            if let Some(packed) = bounded(values, raw.len(), numbers) {
+                raw = packed;
+            }
+        }
+        out.extend(raw);
     }
     out.extend_from_slice(&first[first.len() - right..]);
+    if let Some(decimal) = decimal.filter(|buf| buf.len() + 1 < out.len() - start) {
+        out.truncate(start);
+        out.push(0);
+        out.extend(decimal);
+    }
 }
 
 fn strings(out: &mut Vec<u8>, values: &[&[u8]]) {
@@ -280,7 +436,7 @@ pub fn table(data: &[u8], sep: u8) -> Option<Vec<u8>> {
         for &(left, right) in ranges[col..].iter().step_by(cols) {
             values.push(&body[left..right]);
         }
-        column(&mut out, &mut values, true);
+        column(&mut out, &mut values, true, Numbers::Original);
     }
     out.extend([0, END]);
     out.extend_from_slice(&data[end - eol.len()..]);
@@ -288,11 +444,74 @@ pub fn table(data: &[u8], sep: u8) -> Option<Vec<u8>> {
     (out.len() < data.len() && restore(&out, data.len()).as_deref() == Some(data)).then_some(out)
 }
 
-pub fn transform(data: &[u8]) -> Option<Vec<u8>> {
-    transform_with_padding(data, false)
+// Numbered lines are a one-column template. Keep the prefix and suffix of
+// each line verbatim, including a possible CR before LF.
+pub fn numbered_lines(data: &[u8]) -> Option<Vec<u8>> {
+    let mut lines = data.split_inclusive(|&byte| byte == b'\n');
+    let first = lines.next()?.strip_suffix(b"\n")?;
+    let second = lines.next()?.strip_suffix(b"\n")?;
+    if first == second || first.len() > 2048 {
+        return None;
+    }
+    let shared = first.iter().zip(second).take_while(|(a, b)| a == b).count();
+    let left = shared
+        - first[..shared]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+    let digits = first[left..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let prefix = &first[..left];
+    let suffix = &first[left + digits..];
+    if digits == 0 || prefix.contains(&0) || suffix.contains(&0) {
+        return None;
+    }
+    let (mut end, mut values) = (0, Vec::new());
+    for line in data.split_inclusive(|&byte| byte == b'\n').take(MAX_ROWS) {
+        let Some(value) = line
+            .strip_suffix(b"\n")
+            .and_then(|line| line.strip_prefix(prefix))
+            .and_then(|line| line.strip_suffix(suffix))
+        else {
+            break;
+        };
+        if !(1..=18).contains(&value.len()) || !value.iter().all(u8::is_ascii_digit) {
+            break;
+        }
+        values.push(value);
+        end += line.len();
+    }
+    if values.len() < 8 || end < data.len() / 2 {
+        return None;
+    }
+    let (width, base, step) = progression(&values, true)?;
+    let mut out = Vec::new();
+    out.extend((values.len() as u32).to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    terminated(&mut out, b"\n");
+    terminated(&mut out, prefix);
+    out.extend([SERIES, width as u8]);
+    out.extend(base.to_le_bytes());
+    out.extend(step.to_le_bytes());
+    terminated(&mut out, suffix);
+    out.push(END);
+    out.extend_from_slice(&data[end - 1..]);
+    (out.len() < data.len()).then_some(out)
 }
 
-pub fn transform_with_padding(data: &[u8], padded: bool) -> Option<Vec<u8>> {
+struct Template<'a> {
+    prefix: &'a [u8],
+    suffix: &'a [u8],
+    separator: &'a [u8],
+    layout: Vec<u8>,
+    columns: Vec<Vec<&'a [u8]>>,
+    rows: usize,
+}
+
+fn template(data: &[u8]) -> Option<Template<'_>> {
     let start = data
         .iter()
         .position(|&b| b == b'[')
@@ -360,20 +579,84 @@ pub fn transform_with_padding(data: &[u8], padded: bool) -> Option<Vec<u8>> {
     if rows < 5 || end - start < data.len() / 2 {
         return None;
     }
-    let mut out = Vec::new();
-    out.extend((rows as u32).to_le_bytes());
-    out.extend((start as u32).to_le_bytes());
-    out.extend_from_slice(data.get(..start)?);
-    terminated(&mut out, sep);
-    let mut parts = template.split(|&b| b == 0);
-    out.extend_from_slice(parts.next()?);
-    for (mut values, part) in columns.into_iter().zip(parts) {
-        column(&mut out, &mut values, padded);
-        out.extend_from_slice(part);
+    Some(Template {
+        prefix: &data[..start],
+        suffix: &data[end..],
+        separator: sep,
+        layout: template,
+        columns,
+        rows,
+    })
+}
+
+impl Template<'_> {
+    fn encode(&self, size: usize, padded: bool, numbers: Numbers) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend((self.rows as u32).to_le_bytes());
+        out.extend((self.prefix.len() as u32).to_le_bytes());
+        out.extend_from_slice(self.prefix);
+        terminated(&mut out, self.separator);
+        let mut parts = self.layout.split(|&b| b == 0);
+        out.extend_from_slice(parts.next()?);
+        let mut values = Vec::with_capacity(self.rows);
+        for (col, part) in self.columns.iter().zip(parts) {
+            values.clear();
+            values.extend_from_slice(col);
+            column(&mut out, &mut values, padded, numbers);
+            out.extend_from_slice(part);
+        }
+        out.extend([0, END]);
+        out.extend_from_slice(self.suffix);
+        (out.len() < size).then_some(out)
     }
-    out.extend([0, END]);
-    out.extend_from_slice(data.get(end..)?);
-    (out.len() < data.len()).then_some(out)
+}
+
+pub fn variants(data: &[u8]) -> [Option<Vec<u8>>; 5] {
+    let Some(parsed) = template(data) else {
+        return [None, None, None, None, None];
+    };
+    let original = parsed.encode(data.len(), false, Numbers::Original);
+    let padded = data
+        .windows(2)
+        .any(|p| p[0] == b'0' && p[1].is_ascii_digit());
+    let alternate = if padded {
+        parsed
+            .encode(data.len(), true, Numbers::Original)
+            .filter(|buf| Some(buf) != original.as_ref())
+    } else {
+        None
+    };
+    let packed = parsed
+        .encode(data.len(), true, Numbers::Packed)
+        .filter(|buf| Some(buf) != original.as_ref() && Some(buf) != alternate.as_ref());
+    let entropy = (parsed.rows >= 128)
+        .then(|| parsed.encode(data.len(), true, Numbers::Entropy))
+        .flatten()
+        .filter(|buf| {
+            [original.as_ref(), alternate.as_ref(), packed.as_ref()]
+                .into_iter()
+                .flatten()
+                .all(|other| buf != other)
+        });
+    let decimal = (parsed.rows >= 16
+        && parsed
+            .columns
+            .iter()
+            .any(|col| decimal(col[0]).is_some() && decimal(col[1]).is_some()))
+    .then(|| parsed.encode(data.len(), true, Numbers::Decimal))
+    .flatten()
+    .filter(|buf| {
+        [
+            original.as_ref(),
+            alternate.as_ref(),
+            packed.as_ref(),
+            entropy.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|other| buf != other)
+    });
+    [original, alternate, packed, entropy, decimal]
 }
 
 fn take<'a>(src: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -403,6 +686,37 @@ fn integer_bytes(value: i64, buffer: &mut [u8; 20]) -> &[u8] {
         buffer[i] = b'-';
     }
     &buffer[i..]
+}
+
+fn decimal_bytes(value: i64, width: usize, trim: bool, buffer: &mut [u8; 22]) -> &[u8] {
+    let mut pos = buffer.len();
+    let mut magnitude = value.unsigned_abs();
+    for _ in 0..width {
+        pos -= 1;
+        buffer[pos] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+    }
+    let mut end = buffer.len();
+    if trim {
+        while end > pos + 1 && buffer[end - 1] == b'0' {
+            end -= 1;
+        }
+    }
+    pos -= 1;
+    buffer[pos] = b'.';
+    loop {
+        pos -= 1;
+        buffer[pos] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        pos -= 1;
+        buffer[pos] = b'-';
+    }
+    &buffer[pos..end]
 }
 
 fn read_varint(src: &mut &[u8]) -> Option<u64> {
@@ -547,6 +861,62 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
                     append(row, integer_bytes(value, &mut digits))?;
                 }
             }
+            BOUNDED | ENTROPY => {
+                cells = cells.checked_add(rows)?;
+                if cells > MAX_CELLS {
+                    return None;
+                }
+                let base = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
+                let mut records = records.iter_mut();
+                let mut digits = [0; 20];
+                let put = |offset| {
+                    let value = base.checked_add(i64::from(offset))?;
+                    append(records.next()?, integer_bytes(value, &mut digits))
+                };
+                if tag == ENTROPY {
+                    let span = u32::from(take(&mut src, 1)?[0]);
+                    let len = u32::from_le_bytes(take(&mut src, 4)?.try_into().ok()?) as usize;
+                    let payload = take(&mut src, len)?;
+                    packed::entropy_decode(span, rows, payload, put)?;
+                } else {
+                    let span = u32::from_le_bytes(take(&mut src, 4)?.try_into().ok()?);
+                    Packed::new(span, rows).read(&mut src, put)?;
+                }
+            }
+            DECIMAL => {
+                cells = cells.checked_add(rows)?;
+                if cells > MAX_CELLS {
+                    return None;
+                }
+                let flags = take(&mut src, 1)?[0];
+                let width = (flags & 15) as usize;
+                if flags & !(15 | TRIM_FRACTION | DECIMAL_RANGE) != 0 || !(1..=9).contains(&width) {
+                    return None;
+                }
+                let trim = flags & TRIM_FRACTION != 0;
+                let base = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
+                let mut buffer = [0; 22];
+                if flags & DECIMAL_RANGE != 0 {
+                    let span = u32::from_le_bytes(take(&mut src, 4)?.try_into().ok()?);
+                    let mut records = records.iter_mut();
+                    Packed::new(span, rows).read(&mut src, |digit| {
+                        let value = base.checked_add(i64::from(digit))?;
+                        append(
+                            records.next()?,
+                            decimal_bytes(value, width, trim, &mut buffer),
+                        )
+                    })?;
+                } else {
+                    let step = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
+                    let mut value = base;
+                    for (index, record) in records.iter_mut().enumerate() {
+                        if index != 0 {
+                            value = value.checked_add(step)?;
+                        }
+                        append(record, decimal_bytes(value, width, trim, &mut buffer))?;
+                    }
+                }
+            }
             _ => return None,
         }
     }
@@ -555,7 +925,70 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{restore, transform};
+    use super::{restore, variants};
+
+    #[test]
+    fn numbered_lines_restore_padded_counters_crlf_and_tail() {
+        let mut data = Vec::new();
+        for i in 992..1012 {
+            data.extend(format!("Frame {i:03}: ready.\r\n").bytes());
+        }
+        data.extend_from_slice(b"Frame 1012: partial");
+        let template = super::numbered_lines(&data).unwrap();
+        assert_eq!(
+            restore(&template, data.len()).as_deref(),
+            Some(data.as_slice())
+        );
+        data[7] = b'7';
+        assert!(super::numbered_lines(&data).is_none());
+    }
+
+    #[test]
+    fn decimal_columns_preserve_fraction_width_and_numeric_spelling() {
+        let mut rows = Vec::new();
+        for i in 0..320i64 {
+            let mut buffer = [0; 22];
+            let series =
+                std::str::from_utf8(super::decimal_bytes(i * 137 - 7380, 2, true, &mut buffer))
+                    .unwrap();
+            let fraction = (i * 17 + i * i) % 293;
+            rows.push(format!(
+                r#"{{"when":{series},"price":12.{fraction:03},"literal":-0.0,"exponent":1.25E+2}}"#
+            ));
+        }
+        let data = format!("[\r\n{}\r\n]", rows.join(",\r\n"));
+        let [_, _, _, _, decimal] = variants(data.as_bytes());
+        let decimal = decimal.expect("decimal columns should be packed");
+        assert_eq!(
+            restore(&decimal, data.len()).as_deref(),
+            Some(data.as_bytes())
+        );
+        assert!(restore(&decimal[..decimal.len() - 1], data.len()).is_none());
+        assert!(super::decimal(b"-0.00").is_none());
+        assert!(super::decimal(b"1.25E+2").is_none());
+    }
+
+    #[test]
+    fn skewed_signed_columns_restore_exact_json() {
+        let mut data = String::from("[\n");
+        for i in 0..512 {
+            if i != 0 {
+                data.push_str(",\n");
+            }
+            let reading = if i % 19 == 0 { i % 127 } else { i % 3 - 2 };
+            data.push_str(&format!(
+                r#"  {{"id":{i}, "reading":{reading}, "literal":"0007"}}"#
+            ));
+        }
+        data.push_str("\n]\r\n");
+        let [_, _, packed, entropy, _] = variants(data.as_bytes());
+        let entropy = entropy.unwrap();
+        assert!(entropy.len() < packed.unwrap().len());
+        assert_eq!(
+            restore(&entropy, data.len()).as_deref(),
+            Some(data.as_bytes())
+        );
+    }
 
     #[test]
     fn table_keeps_quotes_padded_ids_and_partial_rows() {
@@ -576,8 +1009,9 @@ mod tests {
             .map(|i| format!(r#"{{"id":"item{i:04}"}}"#))
             .collect();
         let input = format!("[{}]", rows.join(","));
-        let t = super::transform_with_padding(input.as_bytes(), true).unwrap();
-        assert!(t.len() < transform(input.as_bytes()).unwrap().len());
+        let [original, padded, ..] = variants(input.as_bytes());
+        let t = padded.unwrap();
+        assert!(t.len() < original.unwrap().len());
         assert_eq!(restore(&t, input.len()).as_deref(), Some(input.as_bytes()));
     }
 
@@ -600,10 +1034,17 @@ mod tests {
             );
         }
         input.extend_from_slice(b"]}");
-        let transformed = transform(&input).expect("repeated object template should be found");
+        let [original, _, packed, ..] = variants(&input);
+        let transformed = original.expect("repeated object template should be found");
         assert!(transformed.len() < input.len());
         assert_eq!(
             restore(&transformed, input.len()).as_deref(),
+            Some(input.as_slice())
+        );
+        let packed = packed.expect("bounded numeric column should be packed");
+        assert!(packed.len() < transformed.len());
+        assert_eq!(
+            restore(&packed, input.len()).as_deref(),
             Some(input.as_slice())
         );
     }

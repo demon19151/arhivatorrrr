@@ -529,19 +529,21 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
     // a much shorter sequence of column values.
     let mut jobs = Vec::new();
     if is_json {
-        let original = json::transform(d);
-        let alternate = d
-            .windows(2)
-            .any(|p| p[0] == b'0' && p[1].is_ascii_digit())
-            .then(|| json::transform_with_padding(d, true))
-            .flatten()
-            .filter(|other| Some(other) != original.as_ref());
+        let [original, alternate, packed, entropy, decimal] = json::variants(d);
+        for numeric in packed.into_iter().chain(entropy).chain(decimal) {
+            jobs.push((17, 0, Some(numeric)));
+        }
         for buf in original.into_iter().chain(alternate) {
             if let Some(block) = candidate(17, 0, &buf, best.len()) {
                 best = block;
             }
         }
     } else if !binary && trial && freq[b'\n' as usize] >= 9 {
+        if freq[b'0' as usize..=b'9' as usize].iter().sum::<usize>() >= 8 {
+            if let Some(buf) = json::numbered_lines(d) {
+                jobs.push((17, 0, Some(buf)));
+            }
+        }
         for sep in *b",;\t|" {
             if freq[sep as usize] >= 8 {
                 if let Some(buf) = json::table(d, sep) {
