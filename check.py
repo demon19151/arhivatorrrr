@@ -41,6 +41,16 @@ def samples():
     burst_edges[-91:] = b'\x0b' * 91
     yield 'sparse-burst-edges', bytes(burst_edges)
     yield 'random', rng.randbytes(65536)
+    mp4 = (len(b'ftypisom\x00\x00\x00\x00').to_bytes(4, 'big') +
+           b'ftypisom\x00\x00\x00\x00' + (8).to_bytes(4, 'big') + b'mdat')
+    yield 'mp4', mp4
+    yield 'mp3', b'\xff\xfb\x90\x64' + bytes([0x55]) * (417 - 4)
+    cr2 = bytearray(22)
+    cr2[:4] = b'II*\x00'
+    cr2[4:8] = (16).to_bytes(4, 'little')
+    cr2[8:12] = b'CR\x02\x00'
+    cr2[12:16] = (16).to_bytes(4, 'little')
+    yield 'cr2', bytes(cr2)
     yield 'text', Path('src/codec.rs').read_bytes()
     yield 'english-repeated-phrases', (b'The compression method predicts patterns in English text. '
           b'The compression method predicts patterns in English text.\r\n' * 1200)

@@ -12,6 +12,7 @@ const CSV_RAW_DICT: u8 = 37;
 const CSV_CODED_DICT: u8 = 38;
 const PHRASE_RUN: u8 = 43;
 const PHRASE_RAW: u8 = 44;
+const WORD_REPEAT_RUN: u8 = 45;
 
 // MP4: validate an ISO-BMFF `ftyp` box rather than matching four bytes.
 fn mp4(data: &[u8]) -> bool {
@@ -730,6 +731,18 @@ fn encode(d: &[u8], trial: bool) -> Vec<u8> {
         if text_like && d.len() <= 262_144 {
             if let Some(tokens) = vocab::encode(d) {
                 if let Some(phrases) = repeat::encode_phrases(&tokens) {
+                    let limit = best.len().saturating_sub(9);
+                    if let Some(payload) = model::run_encode(&phrases, 1, limit) {
+                        if payload.len() + 9 < best.len() {
+                            best.clear();
+                            best.push(WORD_REPEAT_RUN);
+                            best.extend((tokens.len() as u32).to_le_bytes());
+                            best.extend((phrases.len() as u32).to_le_bytes());
+                            best.extend(payload);
+                        }
+                    }
+                }
+                if let Some(phrases) = repeat::encode_phrases(&tokens) {
                     let limit = best.len().saturating_sub(13).min(phrases.len());
                     let coded = model::run_encode(&phrases, 1, limit);
                     let payload = coded.as_deref().unwrap_or(&phrases);
@@ -1168,6 +1181,17 @@ fn decode(block: &[u8], n: usize) -> Option<Vec<u8>> {
         };
         return vocab::restore(&repeat::decode_phrases(&phrases, token_len)?, n);
     }
+    if mode == WORD_REPEAT_RUN {
+        let token_len = num(block.get(1..)?)?;
+        let repeat_len = num(block.get(5..)?)?;
+        if token_len >= n || repeat_len >= token_len {
+            return None;
+        }
+        let mut phrases = vec![0; repeat_len];
+        model::run::<true>(&mut phrases, block.get(9..)?, 1)?;
+        let tokens = repeat::decode_phrases(&phrases, token_len)?;
+        return vocab::restore(&tokens, n);
+    }
     if mode == RECORDS {
         return records::decode(block.get(2..)?, n, *block.get(1)? as usize);
     }
@@ -1574,8 +1598,31 @@ mod tests {
     fn fixed_word_and_repeat_candidate_restores_english() {
         let data = b"The compression method predicts patterns in English text.\r\n".repeat(800);
         let block = super::encode(&data, true);
-        assert!(matches!(block[0], 33..=36 | 43..=44));
+        assert!(matches!(block[0], 33..=36 | 43..=45));
         assert_eq!(decode(&block, data.len()).as_deref(), Some(data.as_slice()));
+    }
+
+    #[test]
+    fn word_dictionary_phrase_references_restore_rare_and_common_words() {
+        let mut data = Vec::new();
+        for row in 0..1600 {
+            data.extend_from_slice(b"The ");
+            let variants: [&[u8]; 3] = [b"swift", b"quiet", b"bright"];
+            data.extend_from_slice(variants[(row / 8) % 3]);
+            data.extend_from_slice(b" fox crossed the path and returned home.\r\n");
+        }
+        let archive = super::pack(&data);
+        assert!(
+            archive[8] == 45
+                || archive[8] == 43
+                || archive[8] == 44
+                || archive[8] == 33
+                || archive[8] == 34
+                || archive[8] == 35
+                || archive[8] == 36
+                || archive[8] == 0
+        );
+        assert_eq!(super::unpack(&archive), Some(data));
     }
 
     #[test]

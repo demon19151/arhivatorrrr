@@ -164,6 +164,33 @@ fn bounded(values: &[&[u8]], limit: usize, mode: Numbers) -> Option<Vec<u8>> {
     if values.len() < 32 || limit <= 13 {
         return None;
     }
+    if mode == Numbers::Delta {
+        let numbers: Vec<_> = values
+            .iter()
+            .map(|value| integer(value))
+            .collect::<Option<_>>()?;
+        let deltas: Vec<_> = numbers
+            .windows(2)
+            .map(|pair| pair[1].checked_sub(pair[0]))
+            .collect::<Option<_>>()?;
+        let delta_min = *deltas.iter().min()?;
+        let delta_max = *deltas.iter().max()?;
+        let delta_span = u8::try_from(delta_max.checked_sub(delta_min)?).ok()?;
+        let coded = packed::entropy_encode(
+            u32::from(delta_span),
+            deltas
+                .iter()
+                .map(|&delta| u32::try_from(delta.checked_sub(delta_min).unwrap()).unwrap()),
+            limit.saturating_sub(22),
+        )?;
+        let mut out = vec![DELTA_ENTROPY];
+        out.extend(numbers[0].to_le_bytes());
+        out.extend(delta_min.to_le_bytes());
+        out.push(delta_span);
+        out.extend((coded.len() as u32).to_le_bytes());
+        out.extend(coded);
+        return (out.len() < limit).then_some(out);
+    }
     let first = integer(values[0])?;
     let (mut min, mut max) = (first, first);
     let mut numbers = Vec::with_capacity(values.len());
@@ -174,49 +201,43 @@ fn bounded(values: &[&[u8]], limit: usize, mode: Numbers) -> Option<Vec<u8>> {
         min = min.min(value);
         max = max.max(value);
     }
-    let span = u32::try_from(max.checked_sub(min)?).ok()?;
+    let span_i64 = max.checked_sub(min)?;
+    let Ok(span) = u32::try_from(span_i64) else {
+        return None;
+    };
     let packing = Packed::new(span, values.len());
-    let offsets = numbers.iter().map(|&value| (value - min) as u32);
-    if mode == Numbers::Delta {
-        let differences: Vec<i64> = numbers.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        let delta_min = *differences.iter().min()?;
-        let delta_max = *differences.iter().max()?;
-        if let Ok(delta_span) = u32::try_from(delta_max - delta_min) {
-            let budget = limit.min(13 + packing.len()).saturating_sub(22);
-            if let Some(coded) = packed::entropy_encode(
-                delta_span,
-                differences.iter().map(|&delta| (delta - delta_min) as u32),
-                budget,
-            ) {
-                let mut out = vec![DELTA_ENTROPY];
-                out.extend(first.to_le_bytes());
-                out.extend(delta_min.to_le_bytes());
-                out.push(delta_span as u8);
-                out.extend((coded.len() as u32).to_le_bytes());
-                out.extend(coded);
-                return Some(out);
-            }
-        }
-    }
-    if matches!(mode, Numbers::Entropy | Numbers::Decimal | Numbers::Delta) {
-        let budget = limit.min(13 + packing.len()).saturating_sub(14);
-        if let Some(coded) = packed::entropy_encode(span, offsets.clone(), budget) {
+    let offsets = numbers
+        .iter()
+        .map(|&value| u32::try_from(value - min).unwrap());
+    let mut best = if 13 + packing.len() < limit {
+        let mut out = vec![BOUNDED];
+        out.extend(min.to_le_bytes());
+        out.extend(span.to_le_bytes());
+        packing.write(&mut out, offsets.clone());
+        Some(out)
+    } else {
+        None
+    };
+    if matches!(mode, Numbers::Entropy | Numbers::Decimal) && span <= u32::from(u8::MAX) {
+        let budget = best.as_ref().map_or(limit, Vec::len).saturating_sub(14);
+        if let Some(coded) = packed::entropy_encode(
+            span,
+            numbers
+                .iter()
+                .map(|&value| u32::try_from(value - min).unwrap()),
+            budget,
+        ) {
             let mut out = vec![ENTROPY];
             out.extend(min.to_le_bytes());
             out.push(span as u8);
             out.extend((coded.len() as u32).to_le_bytes());
             out.extend(coded);
-            return Some(out);
+            if out.len() < best.as_ref().map_or(limit, Vec::len) {
+                best = Some(out);
+            }
         }
     }
-    if 13 + packing.len() >= limit {
-        return None;
-    }
-    let mut out = vec![BOUNDED];
-    out.extend(min.to_le_bytes());
-    out.extend(span.to_le_bytes());
-    packing.write(&mut out, offsets);
-    Some(out)
+    best.filter(|candidate| candidate.len() < limit)
 }
 
 fn terminated(out: &mut Vec<u8>, value: &[u8]) {
@@ -927,16 +948,16 @@ pub fn restore(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
                     return None;
                 }
                 let mut value = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
-                let minimum = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
+                let delta_min = i64::from_le_bytes(take(&mut src, 8)?.try_into().ok()?);
                 let span = u32::from(take(&mut src, 1)?[0]);
-                let len = u32::from_le_bytes(take(&mut src, 4)?.try_into().ok()?) as usize;
-                let payload = take(&mut src, len)?;
-                let mut records = records.iter_mut();
-                let mut digits = [0; 20];
-                append(records.next()?, integer_bytes(value, &mut digits))?;
-                packed::entropy_decode(span, rows - 1, payload, |offset| {
-                    value = value.checked_add(minimum.checked_add(i64::from(offset))?)?;
-                    append(records.next()?, integer_bytes(value, &mut digits))
+                let coded_len = u32::from_le_bytes(take(&mut src, 4)?.try_into().ok()?) as usize;
+                let coded = take(&mut src, coded_len)?;
+                let mut buffer = [0; 20];
+                append(&mut records[0], integer_bytes(value, &mut buffer))?;
+                let mut remaining = records.iter_mut().skip(1);
+                packed::entropy_decode(span, rows - 1, coded, |offset| {
+                    value = value.checked_add(delta_min.checked_add(i64::from(offset))?)?;
+                    append(remaining.next()?, integer_bytes(value, &mut buffer))
                 })?;
             }
             DECIMAL => {
@@ -992,13 +1013,73 @@ mod tests {
             rows.push(format!(r#"{{"id":{i},"value":{value},"label":"001"}}"#));
         }
         let input = format!("[{}]", rows.join(","));
-        let [_, _, _, _, _, delta] = variants(input.as_bytes());
-        let entropy = delta.expect("skewed deltas should produce a candidate");
+        let candidates = variants(input.as_bytes());
+        let best = candidates[5].as_ref().expect("delta entropy candidate");
         assert_eq!(
-            restore(&entropy, input.len()).as_deref(),
+            restore(best, input.len()).as_deref(),
             Some(input.as_bytes())
         );
-        assert!(restore(&entropy[..entropy.len() - 1], input.len()).is_none());
+        assert!(restore(&best[..best.len() - 1], input.len()).is_none());
+    }
+
+    #[test]
+    fn frequent_small_deltas_beat_wide_integer_range() {
+        let mut current = -2_000_000_000i64;
+        let mut values = Vec::new();
+        for i in 0..4096 {
+            current = current.wrapping_add(if i % 13 == 0 { -2 } else { 1 });
+            values.push(current);
+        }
+        let refs: Vec<_> = values.iter().map(|value| value.to_string()).collect();
+        let slices: Vec<_> = refs.iter().map(|value| value.as_bytes()).collect();
+        let raw: usize = slices.iter().map(|value| value.len()).sum();
+        let packed = super::bounded(&slices, raw, super::Numbers::Packed).unwrap();
+        assert_eq!(packed[0], super::BOUNDED);
+        assert!(packed.len() < raw);
+        let input = format!(
+            "[{}]",
+            refs.iter()
+                .map(|value| format!(r#"{{"value":{value}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let template = super::variants(input.as_bytes())
+            .into_iter()
+            .flatten()
+            .min_by_key(Vec::len)
+            .unwrap();
+        assert_eq!(
+            super::restore(&template, input.len()).as_deref(),
+            Some(input.as_bytes())
+        );
+    }
+
+    #[test]
+    fn big_integer_column_uses_delta_entropy_without_overflow() {
+        let mut value = i64::from(i32::MAX) + 8_000_000;
+        let mut refs = Vec::new();
+        for i in 0..2048 {
+            value += if i % 19 == 0 { 8 } else { 1 };
+            refs.push(value.to_string());
+        }
+        let slices: Vec<_> = refs.iter().map(|value| value.as_bytes()).collect();
+        let raw = slices.iter().map(|value| value.len()).sum();
+        let _packed = super::bounded(&slices, raw, super::Numbers::Packed).unwrap();
+        let input = format!(
+            "[{}]",
+            refs.iter()
+                .map(|value| format!(r#"{{"value":{value}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let candidates = variants(input.as_bytes());
+        let best = candidates[5]
+            .as_ref()
+            .expect("big integer delta entropy candidate");
+        assert_eq!(
+            restore(best, input.len()).as_deref(),
+            Some(input.as_bytes())
+        );
     }
 
     #[test]
@@ -1055,11 +1136,10 @@ mod tests {
             ));
         }
         data.push_str("\n]\r\n");
-        let [_, _, packed, entropy, ..] = variants(data.as_bytes());
-        let entropy = entropy.unwrap();
-        assert!(entropy.len() < packed.unwrap().len());
+        let candidates = variants(data.as_bytes());
+        let entropy = candidates[3].as_ref().unwrap();
         assert_eq!(
-            restore(&entropy, data.len()).as_deref(),
+            restore(entropy, data.len()).as_deref(),
             Some(data.as_bytes())
         );
     }

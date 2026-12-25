@@ -19,7 +19,7 @@ pub fn encode_phrases(d: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn encode_min(d: &[u8], min_len: usize) -> Option<Vec<u8>> {
-    if d.len() < min_len * 4 || d.len() < 8 {
+    if d.len() < 8 || (min_len != 4 && d.len() < min_len * 4) {
         return None;
     }
     let mut seen = vec![0usize; d.len().next_power_of_two().min(1 << 18)];
@@ -37,10 +37,15 @@ fn encode_min(d: &[u8], min_len: usize) -> Option<Vec<u8>> {
             i += 1;
             continue;
         }
-        let mut len = min_len;
-        while i + len < d.len() && d[j + len] == d[i + len] {
-            len += 1
-        }
+        let len = if min_len == 4 {
+            common4(d, j, i, min_len)
+        } else {
+            let mut length = min_len;
+            while i + length < d.len() && d[j + length] == d[i + length] {
+                length += 1
+            }
+            length
+        };
         number(&mut out, i - start);
         out.extend(&d[start..i]);
         number(&mut out, i - j);
@@ -76,6 +81,19 @@ pub fn decode(mut src: &[u8], n: usize) -> Option<Vec<u8>> {
 pub fn decode_short(src: &[u8], n: usize) -> Option<Vec<u8>> {
     let mut src = src;
     decode_min(&mut src, n, 8)
+}
+
+fn common4(data: &[u8], mut left: usize, mut right: usize, minimum: usize) -> usize {
+    let start = right;
+    while right + 8 <= data.len() && data[left..left + 8] == data[right..right + 8] {
+        left += 8;
+        right += 8;
+    }
+    while right < data.len() && data[left] == data[right] {
+        left += 1;
+        right += 1;
+    }
+    (right - start).max(minimum)
 }
 
 pub fn decode_phrases(src: &[u8], n: usize) -> Option<Vec<u8>> {

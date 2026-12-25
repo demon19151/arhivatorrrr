@@ -239,7 +239,7 @@ pub fn encode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
             best = Some(front);
         }
     }
-    best
+    best.filter(|candidate| candidate.len() < limit)
 }
 
 fn encode_variant(

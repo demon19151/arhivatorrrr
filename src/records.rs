@@ -6,7 +6,6 @@ const RADIX: u8 = 35;
 const DELTA: u8 = 36;
 const ENTROPY: u8 = 37;
 const EXCEPTIONS: u8 = 38;
-const DELTA_ENTROPY: u8 = 39;
 
 fn deltas(
     data: &[u8],
@@ -83,21 +82,7 @@ pub fn encode(data: &[u8], width: usize, limit: usize) -> Option<Vec<u8>> {
                 words(data, width, col).map(|value| value - min),
                 budget.saturating_sub(9),
             );
-            let delta_budget = entropy.as_ref().map_or(budget, |bytes| bytes.len() + 9);
-            let delta_entropy = packed::entropy_encode(
-                span,
-                deltas(data, width, col, first)
-                    .map(|value| (i64::from(value) - i64::from(min_delta)) as u32),
-                delta_budget.saturating_sub(13),
-            );
-            if let Some(coded) = delta_entropy {
-                out.push(DELTA_ENTROPY);
-                out.extend(first.to_le_bytes());
-                out.extend(min_delta.to_le_bytes());
-                out.push(span as u8);
-                out.extend((coded.len() as u32).to_le_bytes());
-                out.extend(coded);
-            } else if let Some(coded) = entropy {
+            if let Some(coded) = entropy {
                 out.push(ENTROPY);
                 out.extend(min.to_le_bytes());
                 out.push((max - min) as u8);
@@ -248,23 +233,6 @@ pub fn decode(mut src: &[u8], n: usize, width: usize) -> Option<Vec<u8>> {
         let (base, rest) = src.split_at_checked(4)?;
         let mut base = u32::from_le_bytes(base.try_into().ok()?);
         src = rest;
-        if bits == DELTA_ENTROPY {
-            let (minimum, rest) = src.split_at_checked(4)?;
-            let minimum = i32::from_le_bytes(minimum.try_into().ok()?);
-            let (&span, rest) = rest.split_first()?;
-            let (len, rest) = rest.split_at_checked(4)?;
-            let len = u32::from_le_bytes(len.try_into().ok()?) as usize;
-            let (coded, rest) = rest.split_at_checked(len)?;
-            src = rest;
-            cells.next()?.copy_from_slice(&base.to_le_bytes());
-            packed::entropy_decode(u32::from(span), rows - 1, coded, |digit| {
-                let delta = i32::try_from(i64::from(minimum) + i64::from(digit)).ok()?;
-                base = base.wrapping_add_signed(delta);
-                cells.next()?.copy_from_slice(&base.to_le_bytes());
-                Some(())
-            })?;
-            continue;
-        }
         if bits == EXCEPTIONS {
             let (span, rest) = src.split_at_checked(2)?;
             let span = u32::from(u16::from_le_bytes(span.try_into().ok()?));
@@ -375,24 +343,6 @@ mod tests {
     use super::{decode, encode};
 
     #[test]
-    fn skewed_delta_stream_wraps_and_rejects_truncation() {
-        let mut value = u32::MAX - 50;
-        let data: Vec<u8> = (0..2051)
-            .flat_map(|i| {
-                value = value.wrapping_add(if i % 19 == 0 { 8 } else { 1 });
-                value.to_le_bytes()
-            })
-            .collect();
-        let coded = encode(&data, 4, data.len()).unwrap();
-        assert_eq!(coded[0], super::DELTA_ENTROPY);
-        assert_eq!(
-            decode(&coded, data.len(), 4).as_deref(),
-            Some(data.as_slice())
-        );
-        assert!(decode(&coded[..coded.len() - 1], data.len(), 4).is_none());
-    }
-
-    #[test]
     fn outliers_restore_across_column_boundaries() {
         let mut data = Vec::new();
         for row in 0..1021u32 {
@@ -422,7 +372,7 @@ mod tests {
             })
             .collect();
         let packed = encode(&data, 4, data.len()).unwrap();
-        assert!(matches!(packed[0], super::ENTROPY | super::DELTA_ENTROPY));
+        assert_eq!(packed[0], super::ENTROPY);
         assert_eq!(
             decode(&packed, data.len(), 4).as_deref(),
             Some(data.as_slice())
@@ -436,7 +386,7 @@ mod tests {
             .flat_map(|i| (i * 2 % 9).to_le_bytes())
             .collect();
         let packed = encode(&data, 4, data.len()).unwrap();
-        assert!(matches!(packed[0], super::RADIX | super::DELTA_ENTROPY));
+        assert_eq!(packed[0], super::RADIX);
         assert_eq!(decode(&packed, data.len(), 4), Some(data));
 
         let mut value = u32::MAX - 8;
@@ -447,7 +397,7 @@ mod tests {
             })
             .collect();
         let packed = encode(&data, 4, data.len()).unwrap();
-        assert!(matches!(packed[0], super::DELTA | super::DELTA_ENTROPY));
+        assert_eq!(packed[0], super::DELTA);
         assert_eq!(decode(&packed, data.len(), 4), Some(data));
     }
 
